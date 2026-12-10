@@ -28,9 +28,14 @@ ROOT = Path(__file__).resolve().parent.parent
 W, PAD = 1000, 32
 
 THEMES = {
-    "light": dict(bg="#ffffff", ink="#111827", soft="#4b5563", faint="#6b7280", rule="#d1d5db", accent="#dc2626"),
-    "dark": dict(bg="#0d1117", ink="#e6edf3", soft="#9ca3af", faint="#8b949e", rule="#30363d", accent="#f87171"),
+    "light": dict(bg="#ffffff", ink="#111827", soft="#4b5563", faint="#6b7280", rule="#d1d5db", accent="#dc2626",
+                  violet="#6b4dff", tint=0.13, streak=0.09),
+    "dark": dict(bg="#0d1117", ink="#e6edf3", soft="#9ca3af", faint="#8b949e", rule="#30363d", accent="#f87171",
+                 violet="#8b7cff", tint=0.11, streak=0.09),
 }
+# The header sheet is a card, not a full-bleed band: its corners are cut in the
+# SVG itself so the sheet carries the radius wherever it is shown.
+HEADER_RADIUS = 18
 # (class, weight) -> (family name, file in fonts/). m = mono labels, s = body, d = display.
 FONTS = {
     ("m", "400"): ("YD Mono", "GeistMono-Regular.ttf"),
@@ -182,27 +187,34 @@ def css(t):
 </style>"""
 
 
-def svg_open(t, h, label, w=W):
-    return [
+def svg_open(t, h, label, w=W, radius=0):
+    head = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
         f'fill="none" role="img" aria-label="{esc(label)}">',
         css(t),
-        f'<rect width="{w}" height="{h}" fill="{t["bg"]}"/>',
     ]
+    if radius:
+        # Everything painted sits inside the rounded sheet, so the fill, the tint
+        # and the streaks all stop at the same corner.
+        head.append(f'<clipPath id="sheet"><rect width="{w}" height="{h}" rx="{radius}"/></clipPath>')
+        head.append('<g clip-path="url(#sheet)">')
+    head.append(f'<rect width="{w}" height="{h}" fill="{t["bg"]}"/>')
+    return head
 
 
 def rule(t, x1, y, x2):
     return f'<line x1="{x1:.1f}" y1="{y:.1f}" x2="{x2:.1f}" y2="{y:.1f}" stroke="{t["rule"]}"/>'
 
 
-def bloom_def(t, gid, opacity):
-    """A soft accent bloom. It fades to nothing at its own edge, so it reads as
+def bloom_def(t, gid, opacity, colour=None):
+    """A soft bloom. It fades to nothing at its own edge, so it reads as
     light on the page rather than as a panel with a border."""
+    colour = colour or t["accent"]
     return (
         f'<radialGradient id="{gid}">'
-        f'<stop offset="0" stop-color="{t["accent"]}" stop-opacity="{opacity}"/>'
-        f'<stop offset="55%" stop-color="{t["accent"]}" stop-opacity="{opacity * 0.38:.3f}"/>'
-        f'<stop offset="100%" stop-color="{t["accent"]}" stop-opacity="0"/>'
+        f'<stop offset="0" stop-color="{colour}" stop-opacity="{opacity}"/>'
+        f'<stop offset="55%" stop-color="{colour}" stop-opacity="{opacity * 0.38:.3f}"/>'
+        f'<stop offset="100%" stop-color="{colour}" stop-opacity="0"/>'
         f'</radialGradient>'
     )
 
@@ -211,12 +223,13 @@ def bloom(gid, cx, cy, rx, ry):
     return f'<ellipse cx="{cx:.0f}" cy="{cy:.0f}" rx="{rx:.0f}" ry="{ry:.0f}" fill="url(#{gid})"/>'
 
 
-def streak_def(t, gid, opacity=0.10):
+def streak_def(t, gid, opacity=0.10, colour=None):
+    colour = colour or t["accent"]
     return (
         f'<linearGradient id="{gid}" x1="0" y1="0" x2="1" y2="0">'
-        f'<stop offset="0" stop-color="{t["accent"]}" stop-opacity="0"/>'
-        f'<stop offset="50%" stop-color="{t["accent"]}" stop-opacity="{opacity}"/>'
-        f'<stop offset="100%" stop-color="{t["accent"]}" stop-opacity="0"/>'
+        f'<stop offset="0" stop-color="{colour}" stop-opacity="0"/>'
+        f'<stop offset="50%" stop-color="{colour}" stop-opacity="{opacity}"/>'
+        f'<stop offset="100%" stop-color="{colour}" stop-opacity="0"/>'
         f'</linearGradient>'
     )
 
@@ -251,11 +264,12 @@ def header(t, D):
     lede = wrap(H["lede"], 17, W - 2 * PAD)
     # Walk the layout once to know the height, then draw into an SVG of that height.
     h = 108 + len(tlines) * (tsize + 6) + 34 + len(lede) * 26 + 26 + 26 + len(H["rows"]) * 24 + 14
-    o = svg_open(t, h, f"{H['kicker']}: {H['title']}")
-    # the header glow: an accent bloom behind the banner, plus two faint streaks
-    o.append(bloom_def(t, "hg", 0.16 if t is THEMES["light"] else 0.13))
-    o.append(streak_def(t, "hs"))
-    o.append(bloom("hg", W * 0.34, 92, 560, 300))
+    o = svg_open(t, h, f"{H['kicker']}: {H['title']}", radius=HEADER_RADIUS)
+    # the header tint: a violet bloom spread across the band rather than a bloom
+    # on one corner, kept low enough to read as a tint and not as a colour wash
+    o.append(bloom_def(t, "hg", t["tint"], t["violet"]))
+    o.append(streak_def(t, "hs", t["streak"], t["violet"]))
+    o.append(bloom("hg", W * 0.5, 40, 660, 270))
     o.append(streak("hs", W * 0.06, h, W * 0.30, -40))
     o.append(streak("hs", W * 0.42, h, W * 0.62, -40, 0.8))
     o.append(T(PAD, 34, H["kicker"].upper(), 11, "faint", ls=2.5))
@@ -276,6 +290,7 @@ def header(t, D):
         o.append(T(PAD, y, label.upper(), 10.5, "faint", ls=2))
         o.append(T(PAD + 132, y, fit(val, 12.5, W - 2 * PAD - 132), 12.5, "ink"))
         y += 24
+    o.append("</g>")
     o.append("</svg>")
     return "\n".join(o)
 
@@ -531,6 +546,8 @@ def render_pngs(names):
                 [chrome, "--headless", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
                  f"--user-data-dir={tmp}/prof", "--virtual-time-budget=600",
                  "--force-device-scale-factor=2", f"--window-size={w},{h + 240}",
+                 # a rounded sheet has to keep its corners transparent in the PNG
+                 "--default-background-color=00000000",
                  f"--screenshot={png}", page.as_uri()],
                 check=True, capture_output=True,
             )

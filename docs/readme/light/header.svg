@@ -3,10 +3,12 @@
 .m{font-family:"YD Mono",ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace} .s{font-family:"YD Sans",-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif} .d{font-family:"YD Display",-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif}
 .ink{fill:#111827} .soft{fill:#4b5563} .faint{fill:#6b7280} .acc{fill:#dc2626}
 </style>
+<clipPath id="sheet"><rect width="1000" height="398" rx="18"/></clipPath>
+<g clip-path="url(#sheet)">
 <rect width="1000" height="398" fill="#ffffff"/>
-<radialGradient id="hg"><stop offset="0" stop-color="#dc2626" stop-opacity="0.16"/><stop offset="55%" stop-color="#dc2626" stop-opacity="0.061"/><stop offset="100%" stop-color="#dc2626" stop-opacity="0"/></radialGradient>
-<linearGradient id="hs" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#dc2626" stop-opacity="0"/><stop offset="50%" stop-color="#dc2626" stop-opacity="0.1"/><stop offset="100%" stop-color="#dc2626" stop-opacity="0"/></linearGradient>
-<ellipse cx="340" cy="92" rx="560" ry="300" fill="url(#hg)"/>
+<radialGradient id="hg"><stop offset="0" stop-color="#6b4dff" stop-opacity="0.13"/><stop offset="55%" stop-color="#6b4dff" stop-opacity="0.049"/><stop offset="100%" stop-color="#6b4dff" stop-opacity="0"/></radialGradient>
+<linearGradient id="hs" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#6b4dff" stop-opacity="0"/><stop offset="50%" stop-color="#6b4dff" stop-opacity="0.09"/><stop offset="100%" stop-color="#6b4dff" stop-opacity="0"/></linearGradient>
+<ellipse cx="500" cy="40" rx="660" ry="270" fill="url(#hg)"/>
 <line x1="60" y1="398" x2="300" y2="-40" stroke="url(#hs)" stroke-width="1.1"/>
 <line x1="420" y1="398" x2="620" y2="-40" stroke="url(#hs)" stroke-width="0.8"/>
 <text x="32.0" y="34.0" font-size="11" class="m faint" letter-spacing="2.5">ENVDOCTOR</text>
@@ -24,4 +26,5 @@
 <text x="164.0" y="336.0" font-size="12.5" class="m ink">MISSING · UNUSED · DYNAMIC</text>
 <text x="32.0" y="360.0" font-size="10.5" class="m faint" letter-spacing="2">SOURCE</text>
 <text x="164.0" y="360.0" font-size="12.5" class="m ink">github.com/YasserDalali/envdoctor</text>
+</g>
 </svg>
