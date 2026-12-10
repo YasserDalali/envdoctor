@@ -3,7 +3,7 @@
     "kicker": "envdoctor",
     "right": "v0.1.0 · MIT · rust 1.74",
     "title": "Catch the env var your example file never declares.",
-    "lede": "One command compares the names your code reads with the names the env example file declares, scans 3,000 files in 44 ms on one thread, and exits 1 when a name is used but not declared.",
+    "lede": "One command compares the names your code reads with the names the env example file declares, scans 3,000 files in 0.29 s, and exits 1 when a name is used but not declared.",
     "rows": [
       [
         "install",
@@ -53,7 +53,7 @@
     "```"
   ],
   "lists": {
-    "lead": "You add `process.env.STRIPE_KEY` to the code. It works on your laptop because your local `.env` has it, and nobody adds it to the env example file, so nobody adds it to the deploy environment either. The app boots, the first payment throws, and you hear about it from a customer. envdoctor prints the difference before you deploy.",
+    "lead": "`process.env.STRIPE_KEY` works on your laptop, because your local `.env` has it. Nobody adds it to the env example file, so nobody adds it to the deploy environment. The app boots, the first payment throws, and a customer tells you. envdoctor prints the difference first.",
     "items": [
       {
         "name": "MISSING",
@@ -70,7 +70,7 @@
       {
         "name": "DYNAMIC",
         "tag": "cannot be verified",
-        "body": "An access that cannot be resolved without running the code. It prints the location and the expression, and never guesses a name.",
+        "body": "Cannot be resolved without running the code. It prints the location and the expression, and never guesses a name.",
         "example": "src/flags.ts:8  process.env[name]"
       }
     ]
@@ -154,7 +154,7 @@
         ]
       }
     ],
-    "note": "The first env file that exists wins, and envdoctor says which one it used and which others it found. --env-file and the config key envFile override the choice. --config and --no-config decide whether envdoctor.config.json is read at all. UNUSED and DYNAMIC never fail the run."
+    "note": "First match wins, and envdoctor names the file it used and the others it found. `--env-file` or the config key `envFile` overrides it. UNUSED and DYNAMIC never fail the run."
   },
   "reads": {
     "title": "what counts as a use",
@@ -173,7 +173,7 @@
       [
         "parser",
         "prose",
-        "Files are parsed with the oxc parser, the same Rust parser oxlint uses, not with regular expressions. process.env.FOO inside a comment, a string or a type does not count, and minified code reads correctly."
+        "Parsed with oxc, the Rust parser oxlint uses, not with regular expressions. A name in a comment, a string or a type does not count."
       ],
       [
         "scanned",
@@ -185,7 +185,7 @@
       [
         "skipped",
         "prose",
-        ".gitignore rules, also outside a git repo, plus node_modules, dist, build, .next and .git. Directories are skipped during the walk, so their contents are never opened."
+        "`.gitignore` rules, even outside a repo, plus node_modules, dist, build, .next and .git, skipped before they are opened."
       ]
     ]
   },
@@ -262,29 +262,35 @@
     ]
   },
   "numbers": {
-    "title": "measured on this machine, single threaded, release build",
+    "title": "measured on a local machine, one process per run",
     "rows": [
-      [
-        "envdoctor --help, 40 runs",
-        "0.6 ms median",
-        0.6
-      ],
-      [
-        "3,000 files, 21 MB, 7 runs",
-        "44 ms median",
-        44
-      ],
-      [
-        "2 file project, 25 runs",
-        "1.1 ms median",
-        1.1
-      ]
+      {
+        "what": "3,000 files, 21 MB, 7 runs",
+        "rust": "0.29 s",
+        "rust_ms": 289,
+        "js": "4.0 s",
+        "js_ms": 4048
+      },
+      {
+        "what": "2 file project, 25 runs",
+        "rust": "1.4 ms",
+        "rust_ms": 1.4,
+        "js": "0.48 s",
+        "js_ms": 476
+      },
+      {
+        "what": "envdoctor --help, 40 runs",
+        "rust": "1.0 ms",
+        "rust_ms": 1.0,
+        "js": "48 ms",
+        "js_ms": 48.5
+      }
     ],
-    "facts": "The speed comes from the parser and from reading each file once. 39 unit tests cover each detection form, the ignore rules, the multiple env file case, config parsing, the JSON shape and the exit codes. The release binary is 1.9 MiB on Linux x86_64, built with opt-level z, LTO and strip."
+    "facts": "The JavaScript port is the same tool: same walk, same report, TypeScript's compiler as the parser, and its output diffs clean against the Rust binary on the corpus. 39 unit tests. Reproduce: see the bench/rust-vs-javascript branch (bench/make-corpus.py, then bench/bench.mjs)."
   },
   "footer": {
     "status": "0.1.0",
-    "note": "MIT · 39 unit tests · what it does not do yet is tracked in issues #1 to #10"
+    "note": "MIT · 39 tests · not done yet: issues #1 to #10"
   },
   "alts": {
     "lists": "The three lists: MISSING, UNUSED and DYNAMIC",
