@@ -33,9 +33,9 @@ THEMES = {
     "dark": dict(bg="#0d1117", ink="#e6edf3", soft="#9ca3af", faint="#8b949e", rule="#30363d", accent="#f87171",
                  violet="#8b7cff", tint=0.11, streak=0.09),
 }
-# The header sheet is a card, not a full-bleed band: its corners are cut in the
-# SVG itself so the sheet carries the radius wherever it is shown.
-HEADER_RADIUS = 18
+# The header and footer sheets are cards, not full-bleed bands: their corners are
+# cut in the SVG itself so the sheet carries the radius wherever it is shown.
+SHEET_RADIUS = 18
 # (class, weight) -> (family name, file in fonts/). m = mono labels, s = body, d = display.
 FONTS = {
     ("m", "400"): ("YD Mono", "GeistMono-Regular.ttf"),
@@ -264,7 +264,7 @@ def header(t, D):
     lede = wrap(H["lede"], 17, W - 2 * PAD)
     # Walk the layout once to know the height, then draw into an SVG of that height.
     h = 108 + len(tlines) * (tsize + 6) + 34 + len(lede) * 26 + 26 + 26 + len(H["rows"]) * 24 + 14
-    o = svg_open(t, h, f"{H['kicker']}: {H['title']}", radius=HEADER_RADIUS)
+    o = svg_open(t, h, f"{H['kicker']}: {H['title']}", radius=SHEET_RADIUS)
     # the header tint: a violet bloom spread across the band rather than a bloom
     # on one corner, kept low enough to read as a tint and not as a colour wash
     o.append(bloom_def(t, "hg", t["tint"], t["violet"]))
@@ -440,17 +440,19 @@ def numbers(t, D):
 def footer(t, D):
     F = D["footer"]
     h = 96
-    o = svg_open(t, h, "Status: " + F["status"])
-    # the footer aurora: light rising from the bottom edge, gone before the rule
-    o.append(bloom_def(t, "fa", 0.20 if t is THEMES["light"] else 0.16))
-    o.append(streak_def(t, "fs", 0.12))
-    o.append(bloom("fa", W * 0.5, h + 64, 640, 210))
+    o = svg_open(t, h, "Status: " + F["status"], radius=SHEET_RADIUS)
+    # the footer tint: the header's violet bloom stood on the bottom edge, so the
+    # band carries the same hue at the same strength as the header, upside down
+    o.append(bloom_def(t, "fg", t["tint"], t["violet"]))
+    o.append(streak_def(t, "fs", t["streak"], t["violet"]))
+    o.append(bloom("fg", W * 0.5, h, 660, 270))
     o.append(streak("fs", W * 0.18, h, W * 0.44, 6))
     o.append(streak("fs", W * 0.58, h, W * 0.86, 6, 0.8))
     o.append(rule(t, PAD, 12, W - PAD))
     o.append(f'<circle cx="{PAD + 4}" cy="38" r="4" fill="{t["accent"]}"/>')
     o.append(T(PAD + 18, 42, "STATUS · " + F["status"].upper(), 11, "ink", ls=2.5))
     o.append(T(W - PAD, 42, fit(F["note"], 11, 620), 11, "faint", anchor="end"))
+    o.append("</g>")
     o.append("</svg>")
     return "\n".join(o)
 
