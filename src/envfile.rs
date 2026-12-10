@@ -44,12 +44,22 @@ pub fn detect(root: &Path) -> Option<Choice> {
     })
 }
 
+/// One env example file and the keys it declares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct File {
+    /// Path as displayed, relative to the scan root.
+    pub name: String,
+    pub entries: Vec<Entry>,
+}
+
 /// One `KEY=value` line of an env file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
     /// 1-based line number in the env file.
     pub line: u32,
+    /// The key is declared with nothing after the `=`.
+    pub empty: bool,
 }
 
 /// Parse an env file into its keys. Values are ignored: envdoctor only cares
@@ -86,9 +96,16 @@ pub fn parse(text: &str) -> Vec<Entry> {
         out.push(Entry {
             name: name.to_string(),
             line,
+            empty: is_empty_value(&body[eq + 1..]),
         });
     }
     out
+}
+
+/// A value that sets nothing: `KEY=`, `KEY=""`, `KEY=''` or `KEY=   `.
+fn is_empty_value(value: &str) -> bool {
+    let value = value.trim();
+    value.is_empty() || value == "\"\"" || value == "''"
 }
 
 fn is_valid_name(name: &str) -> bool {
@@ -107,8 +124,16 @@ mod tests {
         assert_eq!(
             entries,
             vec![
-                Entry { name: "API_URL".into(), line: 1 },
-                Entry { name: "STRIPE_KEY".into(), line: 2 },
+                Entry {
+                    name: "API_URL".into(),
+                    line: 1,
+                    empty: false
+                },
+                Entry {
+                    name: "STRIPE_KEY".into(),
+                    line: 2,
+                    empty: false
+                },
             ]
         );
     }
@@ -120,6 +145,22 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "API_URL");
         assert_eq!(entries[0].line, 4);
+    }
+
+    #[test]
+    fn marks_a_key_declared_with_an_empty_value() {
+        let entries = parse("EMPTY=\nQUOTED_EMPTY=\"\"\nSINGLE=''\nSPACED=   \nFILLED=1\n");
+        let mut empties = Vec::new();
+        let mut filled = Vec::new();
+        for entry in &entries {
+            if entry.empty {
+                empties.push(entry.name.as_str());
+            } else {
+                filled.push(entry.name.as_str());
+            }
+        }
+        assert_eq!(empties, vec!["EMPTY", "QUOTED_EMPTY", "SINGLE", "SPACED"]);
+        assert_eq!(filled, vec!["FILLED"]);
     }
 
     #[test]
@@ -135,7 +176,14 @@ mod tests {
     fn keeps_first_occurrence_and_reports_its_line() {
         let entries = parse("A=1\nB=2\nA=3\n");
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0], Entry { name: "A".into(), line: 1 });
+        assert_eq!(
+            entries[0],
+            Entry {
+                name: "A".into(),
+                line: 1,
+                empty: false
+            }
+        );
     }
 
     #[test]

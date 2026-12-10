@@ -1,12 +1,13 @@
 //! Walking the tree and reading JS/TS sources with the oxc parser.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use ignore::WalkBuilder;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::{Match, WalkBuilder};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
-use oxc_ast_visit::walk::{walk_member_expression, walk_variable_declarator};
+use oxc_ast_visit::walk::{walk_member_expression, walk_variable_declaration, walk_variable_declarator};
 use oxc_ast_visit::Visit;
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
@@ -35,11 +36,22 @@ pub struct DynamicHit {
     pub reason: String,
 }
 
+/// A template key with a literal prefix, e.g. `` `PREFIX_${suffix}` ``.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixHit {
+    pub file: String,
+    pub line: u32,
+    /// The literal text before the first interpolation, e.g. `PREFIX_`.
+    pub prefix: String,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ScanResult {
     pub files_scanned: usize,
     pub env: Vec<EnvHit>,
     pub dynamic: Vec<DynamicHit>,
+    /// Template keys that may read any name with the recorded prefix.
+    pub prefixes: Vec<PrefixHit>,
     /// Files that could not be read or fully parsed.
     pub warnings: Vec<String>,
 }
@@ -49,6 +61,7 @@ pub struct ScanResult {
 pub struct FileScan {
     pub env: Vec<EnvHit>,
     pub dynamic: Vec<DynamicHit>,
+    pub prefixes: Vec<PrefixHit>,
     pub syntax_errors: usize,
 }
 
@@ -77,6 +90,7 @@ pub fn scan_tree(root: &Path, ignore: &[String]) -> ScanResult {
         }
         result.env.extend(scan.env);
         result.dynamic.extend(scan.dynamic);
+        result.prefixes.extend(scan.prefixes);
     }
 
     result
@@ -137,7 +151,13 @@ fn keep_entry(entry: &ignore::DirEntry, root: &Path, rules: &Ignores) -> bool {
         }
     }
 
-    !rules.is_ignored(&relative_display(root, entry.path()))
+    let relative = relative_display(root, entry.path());
+    let ignored = if is_dir {
+        rules.is_ignored_kind(&relative, true)
+    } else {
+        rules.is_ignored(&relative)
+    };
+    !ignored
 }
 
 fn has_source_ext(path: &Path) -> bool {
@@ -149,46 +169,165 @@ fn has_source_ext(path: &Path) -> bool {
     SOURCE_EXTS.contains(&ext.as_str())
 }
 
-/// Patterns from envdoctor.config.json. An entry is a directory name or a path
-/// prefix, e.g. "fixtures" or "src/generated".
+/// Patterns from envdoctor.config.json, with the same syntax as a `.gitignore`
+/// file: `fixtures`, `src/generated/`, `*.gen.ts`, `**/fixtures/**`.
 struct Ignores {
-    patterns: Vec<String>,
+    matcher: Gitignore,
 }
 
 impl Ignores {
     fn new(patterns: &[String]) -> Self {
-        let mut cleaned = Vec::new();
+        let mut builder = GitignoreBuilder::new("");
         for pattern in patterns {
-            let mut text = pattern.trim();
-            if let Some(rest) = text.strip_prefix("./") {
-                text = rest;
+            let text = pattern.trim();
+            let text = text.strip_prefix("./").unwrap_or(text);
+            if text.is_empty() {
+                continue;
             }
-            if let Some(rest) = text.strip_suffix("/**") {
-                text = rest;
-            }
-            text = text.trim_end_matches('/');
-            if !text.is_empty() {
-                cleaned.push(text.to_string());
-            }
+            // A bad glob is dropped, as a bad line in a .gitignore file is.
+            let _ = builder.add_line(None, text);
         }
-        Self { patterns: cleaned }
+        let matcher = builder.build().unwrap_or_else(|_| Gitignore::empty());
+        Self { matcher }
     }
 
     fn is_ignored(&self, relative: &str) -> bool {
-        for pattern in &self.patterns {
-            if relative == pattern {
-                return true;
+        self.is_ignored_kind(relative, false)
+    }
+
+    /// `matched_path_or_any_parents` is what makes a directory pattern like
+    /// `fixtures` skip everything under it, at any depth.
+    fn is_ignored_kind(&self, relative: &str, is_dir: bool) -> bool {
+        if relative.is_empty() {
+            return false;
+        }
+        matches!(
+            self.matcher.matched_path_or_any_parents(relative, is_dir),
+            Match::Ignore(_)
+        )
+    }
+}
+
+/// Names resolved in a first pass over the file, so a later read can follow
+/// them wherever they are declared.
+#[derive(Debug, Default)]
+struct Bindings {
+    /// `const key = "NAME"`: a string constant that may be used as a computed key.
+    strings: BTreeMap<String, String>,
+    /// `const env = process.env`: a local name for the env object itself.
+    env_aliases: BTreeSet<String>,
+    /// `import proc from "node:process"`: a local name for the process object.
+    process_aliases: BTreeSet<String>,
+}
+
+impl Bindings {
+    fn collect<'a>(program: &Program<'a>) -> Self {
+        let mut bindings = Self::default();
+        bindings.visit_program(program);
+        bindings
+    }
+
+    /// True when this member is the env object itself: `process.env`,
+    /// `import.meta.env`, or a local name bound to one of them.
+    fn is_env_object(&self, member: &StaticMemberExpression) -> bool {
+        if member.property.name.as_str() != "env" {
+            return false;
+        }
+        match &member.object {
+            Expression::Identifier(identifier) => {
+                identifier.name.as_str() == "process"
+                    || self.process_aliases.contains(identifier.name.as_str())
+                    || self.env_aliases.contains(identifier.name.as_str())
             }
-            if relative.starts_with(pattern) && relative[pattern.len()..].starts_with('/') {
-                return true;
+            // `globalThis.process.env.KEY`
+            Expression::StaticMemberExpression(inner) => {
+                inner.property.name.as_str() == "process"
+                    && matches!(
+                        &inner.object,
+                        Expression::Identifier(identifier)
+                            if identifier.name.as_str() == "globalThis"
+                    )
             }
-            for part in relative.split('/') {
-                if part == pattern {
-                    return true;
+            Expression::ImportMeta(_) => true,
+            _ => false,
+        }
+    }
+
+    /// True when the expression is the env object itself, parentheses allowed.
+    fn is_env_value(&self, expression: &Expression) -> bool {
+        match expression.get_inner_expression() {
+            Expression::Identifier(identifier) => {
+                self.env_aliases.contains(identifier.name.as_str())
+            }
+            Expression::StaticMemberExpression(member) => self.is_env_object(member),
+            _ => false,
+        }
+    }
+}
+
+impl<'a> Visit<'a> for Bindings {
+    fn visit_variable_declaration(&mut self, declaration: &VariableDeclaration<'a>) {
+        if declaration.kind == VariableDeclarationKind::Const {
+            for declarator in &declaration.declarations {
+                let (BindingPattern::BindingIdentifier(identifier), Some(init)) =
+                    (&declarator.id, &declarator.init)
+                else {
+                    continue;
+                };
+                let name = identifier.name.as_str().to_string();
+                if self.is_env_value(init) {
+                    self.env_aliases.insert(name);
+                    continue;
+                }
+                if let Expression::StringLiteral(literal) = init.get_inner_expression() {
+                    if let Some(text) = literal.value.as_str() {
+                        self.strings.insert(name, text.to_string());
+                    }
                 }
             }
         }
-        false
+        walk_variable_declaration(self, declaration);
+    }
+
+    /// `import { env } from "node:process"` and `import proc from "node:process"`
+    /// are two more ways to reach the same objects.
+    fn visit_import_declaration(&mut self, declaration: &ImportDeclaration<'a>) {
+        let Some(source) = declaration.source.value.as_str() else {
+            return;
+        };
+        if source != "node:process" && source != "process" {
+            return;
+        }
+        let Some(specifiers) = &declaration.specifiers else {
+            return;
+        };
+        for specifier in specifiers {
+            match specifier {
+                ImportDeclarationSpecifier::ImportSpecifier(specifier) => {
+                    if export_name(&specifier.imported) == "env" {
+                        self.env_aliases
+                            .insert(specifier.local.name.as_str().to_string());
+                    }
+                }
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(specifier) => {
+                    self.process_aliases
+                        .insert(specifier.local.name.as_str().to_string());
+                }
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(specifier) => {
+                    self.process_aliases
+                        .insert(specifier.local.name.as_str().to_string());
+                }
+            }
+        }
+    }
+}
+
+/// The text an import names, for `import { env }` and `import { "env" }`.
+fn export_name<'a>(name: &'a ModuleExportName<'a>) -> &'a str {
+    match name {
+        ModuleExportName::IdentifierName(identifier) => identifier.name.as_str(),
+        ModuleExportName::IdentifierReference(identifier) => identifier.name.as_str(),
+        ModuleExportName::StringLiteral(literal) => literal.value.as_str().unwrap_or(""),
     }
 }
 
@@ -198,7 +337,7 @@ pub fn scan_source(file: &str, source: &str) -> FileScan {
     let source_type = SourceType::from_path(Path::new(file)).unwrap_or_else(|_| SourceType::tsx());
     let parsed = Parser::new(&allocator, source, source_type).parse();
 
-    let mut finder = Finder::new(file, source);
+    let mut finder = Finder::new(file, source, Bindings::collect(&parsed.program));
     finder.visit_program(&parsed.program);
 
     let mut scan = finder.scan;
@@ -212,13 +351,15 @@ struct Finder<'a> {
     file: &'a str,
     source: &'a str,
     line_starts: Vec<u32>,
+    /// Names collected before the walk, so a read can be resolved to a name.
+    bindings: Bindings,
     /// Spans of `process.env` objects already explained by an enclosing access.
     done_spans: BTreeSet<(u32, u32)>,
     scan: FileScan,
 }
 
 impl<'a> Finder<'a> {
-    fn new(file: &'a str, source: &'a str) -> Self {
+    fn new(file: &'a str, source: &'a str, bindings: Bindings) -> Self {
         let mut line_starts = vec![0];
         for (index, byte) in source.bytes().enumerate() {
             if byte == b'\n' {
@@ -229,6 +370,7 @@ impl<'a> Finder<'a> {
             file,
             source,
             line_starts,
+            bindings,
             done_spans: BTreeSet::new(),
             scan: FileScan::default(),
         }
@@ -258,6 +400,14 @@ impl<'a> Finder<'a> {
         });
     }
 
+    fn add_prefix(&mut self, span: Span, prefix: &str) {
+        self.scan.prefixes.push(PrefixHit {
+            file: self.file.to_string(),
+            line: self.line_of(span.start),
+            prefix: prefix.to_string(),
+        });
+    }
+
     fn add_dynamic(&mut self, span: Span, expression: String, reason: &str) {
         self.scan.dynamic.push(DynamicHit {
             file: self.file.to_string(),
@@ -269,7 +419,7 @@ impl<'a> Finder<'a> {
 
     fn check_static(&mut self, member: &StaticMemberExpression) {
         // `process.env` on its own, as in Object.keys(process.env).
-        if is_env_object(member) {
+        if self.bindings.is_env_object(member) {
             let key = (member.span.start, member.span.end);
             if !self.done_spans.contains(&key) {
                 let text = self.text_of(member.span);
@@ -278,7 +428,7 @@ impl<'a> Finder<'a> {
             return;
         }
 
-        if !is_env_value(&member.object) {
+        if !self.bindings.is_env_value(&member.object) {
             return;
         }
         let name = member.property.name.as_str().to_string();
@@ -288,15 +438,30 @@ impl<'a> Finder<'a> {
     }
 
     fn check_computed(&mut self, member: &ComputedMemberExpression) {
-        if !is_env_value(&member.object) {
+        if !self.bindings.is_env_value(&member.object) {
             return;
         }
 
-        match &member.expression {
+        match member.expression.get_inner_expression() {
             Expression::StringLiteral(literal) => match literal.value.as_str() {
                 Some(name) => self.add_env(name, member.span),
                 None => self.add_dynamic(member.span, String::new(), "key has a lone surrogate"),
             },
+            // `` process.env[`PREFIX_${x}`] ``: the literal part narrows the names it may read.
+            Expression::TemplateLiteral(template) => self.check_template_key(member, template),
+            // `process.env[key]` where `const key = "NAME"` in the same file.
+            Expression::Identifier(identifier) => {
+                match self.bindings.strings.get(identifier.name.as_str()) {
+                    Some(name) => {
+                        let name = name.clone();
+                        self.add_env(&name, member.span);
+                    }
+                    None => {
+                        let text = self.text_of(member.expression.span());
+                        self.add_dynamic(member.span, text, "computed key, not a string literal");
+                    }
+                }
+            }
             other => {
                 let text = self.text_of(other.span());
                 self.add_dynamic(member.span, text, "computed key, not a string literal");
@@ -305,6 +470,48 @@ impl<'a> Finder<'a> {
 
         let object_span = member.object.span();
         self.done_spans.insert((object_span.start, object_span.end));
+    }
+
+    /// A template key is only as specific as its literal part: `PREFIX_` in
+    /// `` `PREFIX_${suffix}` `` says every declared name with that prefix may be
+    /// read. With no literal part at all there is nothing to check against.
+    fn check_template_key(&mut self, member: &ComputedMemberExpression, template: &TemplateLiteral) {
+        let literal = match template.quasis.first() {
+            Some(element) => quasi_text(element).unwrap_or(""),
+            None => "",
+        };
+
+        if template.expressions.is_empty() {
+            if literal.is_empty() {
+                let text = self.text_of(member.expression.span());
+                self.add_dynamic(member.span, text, "computed key, not a string literal");
+                return;
+            }
+            self.add_env(literal, member.span);
+            return;
+        }
+
+        if literal.is_empty() {
+            let text = self.text_of(member.expression.span());
+            self.add_dynamic(member.span, text, "computed key, not a string literal");
+            return;
+        }
+        self.add_prefix(member.span, literal);
+    }
+
+    /// `const env = process.env` binds the env object to a local name. The
+    /// binding itself is not a use of the object, so it is not reported as one;
+    /// the reads on that name are followed instead.
+    fn check_alias(&mut self, declarator: &VariableDeclarator) {
+        let Some(init) = &declarator.init else { return };
+        if !matches!(&declarator.id, BindingPattern::BindingIdentifier(_)) {
+            return;
+        }
+        if !self.bindings.is_env_value(init) {
+            return;
+        }
+        let span = init.span();
+        self.done_spans.insert((span.start, span.end));
     }
 
     fn check_destructuring(&mut self, declarator: &VariableDeclarator) {
@@ -316,7 +523,7 @@ impl<'a> Finder<'a> {
             Some(init) => init,
             None => return,
         };
-        if !is_env_value(init) {
+        if !self.bindings.is_env_value(init) {
             return;
         }
 
@@ -327,8 +534,21 @@ impl<'a> Finder<'a> {
             };
             self.add_env(&name, property.span);
         }
-        if pattern.rest.is_some() {
-            self.add_dynamic(init.span(), "…rest".to_string(), "rest destructuring");
+        if let Some(rest) = &pattern.rest {
+            // `const { A, ...rest } = process.env`: `rest` may read any name the
+            // pattern does not list, so name the binding instead of saying
+            // "dynamic" and leaving the reader to guess what it covers.
+            let binding = match &rest.argument {
+                BindingPattern::BindingIdentifier(identifier) => {
+                    identifier.name.as_str().to_string()
+                }
+                _ => "…rest".to_string(),
+            };
+            self.add_dynamic(
+                rest.span,
+                binding,
+                "rest destructuring, may read any other declared name",
+            );
         }
 
         let init_span = init.span();
@@ -347,32 +567,34 @@ impl<'a> Visit<'a> for Finder<'a> {
     }
 
     fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        self.check_alias(declarator);
         self.check_destructuring(declarator);
         walk_variable_declarator(self, declarator);
     }
-}
 
-/// True when this member is the env object itself: `process.env` or `import.meta.env`.
-fn is_env_object(member: &StaticMemberExpression) -> bool {
-    if member.property.name.as_str() != "env" {
-        return false;
-    }
-    match &member.object {
-        Expression::Identifier(identifier) => identifier.name.as_str() == "process",
-        Expression::ImportMeta(_) => true,
-        _ => false,
-    }
-}
-
-/// True when the expression is `process.env` or `import.meta.env`, parentheses allowed.
-fn is_env_value(expression: &Expression) -> bool {
-    let mut current = expression;
-    loop {
-        match current {
-            Expression::ParenthesizedExpression(inner) => current = &inner.expression,
-            Expression::StaticMemberExpression(member) => return is_env_object(member),
-            _ => return false,
+    /// A local name bound to the env object, used without a member read, is a
+    /// whole-object use like `process.env` on its own.
+    fn visit_identifier_reference(&mut self, identifier: &IdentifierReference<'a>) {
+        let name = identifier.name.as_str();
+        if !self.bindings.env_aliases.contains(name) {
+            return;
         }
+        if self
+            .done_spans
+            .contains(&(identifier.span.start, identifier.span.end))
+        {
+            return;
+        }
+        self.add_dynamic(identifier.span, name.to_string(), "the whole env object is used");
+    }
+}
+
+/// The cooked text of a template chunk, falling back to the raw text when the
+/// escape sequence is invalid.
+fn quasi_text<'a>(element: &'a TemplateElement<'a>) -> Option<&'a str> {
+    match element.value.cooked {
+        Some(cooked) => cooked.as_str(),
+        None => Some(element.value.raw.as_str()),
     }
 }
 
@@ -452,6 +674,36 @@ mod tests {
     }
 
     #[test]
+    fn detects_global_this_process_env() {
+        let out = scan("const key = globalThis.process.env.STRIPE_SECRET_KEY;\n");
+        assert_eq!(names(&out), vec!["STRIPE_SECRET_KEY"]);
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+    }
+
+    #[test]
+    fn detects_a_renamed_process_import() {
+        let out = scan("import proc from \"node:process\";\nconst key = proc.env.DATABASE_URL;\n");
+        assert_eq!(names(&out), vec!["DATABASE_URL"]);
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+    }
+
+    #[test]
+    fn detects_an_env_import_from_node_process() {
+        let out = scan("import { env } from \"node:process\";\nconst key = env.STRIPE_SECRET_KEY;\n");
+        assert_eq!(names(&out), vec!["STRIPE_SECRET_KEY"]);
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+    }
+
+    #[test]
+    fn detects_a_renamed_env_import() {
+        let out = scan(
+            "import { env as processEnv } from \"node:process\";\nconst key = processEnv.REDIS_URL;\n",
+        );
+        assert_eq!(names(&out), vec!["REDIS_URL"]);
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+    }
+
+    #[test]
     fn detects_destructuring_with_alias_and_default() {
         let out = scan("const { API_URL, PORT = 3000, STRIPE: stripeKey } = process.env;\n");
         assert_eq!(names(&out), vec!["API_URL", "PORT", "STRIPE"]);
@@ -465,6 +717,20 @@ mod tests {
     }
 
     #[test]
+    fn names_the_rest_binding_of_a_destructuring() {
+        let out = scan("const { STRIPE_SECRET_KEY, ...rest } = process.env;\n");
+        assert_eq!(names(&out), vec!["STRIPE_SECRET_KEY"]);
+        assert_eq!(out.dynamic.len(), 1, "{:?}", out.dynamic);
+        assert_eq!(out.dynamic[0].expression, "rest");
+        assert_eq!(out.dynamic[0].line, 1);
+        assert!(
+            out.dynamic[0].reason.contains("may read any other declared name"),
+            "{:?}",
+            out.dynamic[0].reason
+        );
+    }
+
+    #[test]
     fn reports_computed_access_as_dynamic() {
         let out = scan("const value = process.env[name];\n");
         assert!(out.env.is_empty());
@@ -474,10 +740,79 @@ mod tests {
     }
 
     #[test]
-    fn reports_template_computed_access_as_dynamic() {
-        let out = scan("const v = process.env[`PREFIX_${suffix}`];\n");
+    fn resolves_a_computed_key_from_a_string_constant() {
+        let out = scan(
+            "const key = \"STRIPE_SECRET_KEY\";\nconst value = process.env[key];\n",
+        );
+        assert_eq!(names(&out), vec!["STRIPE_SECRET_KEY"]);
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+        assert_eq!(out.env[0].line, 2);
+    }
+
+    #[test]
+    fn resolves_a_computed_key_through_a_type_assertion() {
+        let out = scan("const key = \"DATABASE_URL\" as const;\nprocess.env[key];\n");
+        assert_eq!(names(&out), vec!["DATABASE_URL"]);
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+    }
+
+    #[test]
+    fn keeps_a_computed_key_dynamic_when_the_constant_is_unknown() {
+        let out = scan("const key = pickKey();\nprocess.env[key];\n");
         assert!(out.env.is_empty());
         assert_eq!(out.dynamic.len(), 1);
+        assert_eq!(out.dynamic[0].expression, "key");
+    }
+
+    #[test]
+    fn reads_the_literal_prefix_of_a_template_key() {
+        let out = scan(
+            "const suffix = process.env.STAGE;\nconst url = process.env[`PREFIX_${suffix}`];\n",
+        );
+        assert_eq!(names(&out), vec!["STAGE"]);
+        assert_eq!(out.prefixes.len(), 1);
+        assert_eq!(out.prefixes[0].prefix, "PREFIX_");
+        assert_eq!(out.prefixes[0].line, 2);
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+    }
+
+    #[test]
+    fn keeps_a_template_with_no_literal_prefix_dynamic() {
+        let out = scan("process.env[`${prefix}_KEY`];\n");
+        assert!(out.prefixes.is_empty());
+        assert_eq!(out.dynamic.len(), 1);
+    }
+
+    #[test]
+    fn treats_a_template_without_expressions_as_a_plain_name() {
+        let out = scan("process.env[`PLAIN_KEY`];\n");
+        assert_eq!(names(&out), vec!["PLAIN_KEY"]);
+        assert!(out.prefixes.is_empty());
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+    }
+
+    #[test]
+    fn follows_a_local_binding_of_the_env_object() {
+        let out = scan("const env = process.env;\nconst key = env.STRIPE_SECRET_KEY;\n");
+        assert_eq!(names(&out), vec!["STRIPE_SECRET_KEY"]);
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+        assert_eq!(out.env[0].line, 2);
+    }
+
+    #[test]
+    fn follows_a_local_binding_through_destructuring() {
+        let out = scan("const env = process.env;\nconst { API_URL } = env;\n");
+        assert_eq!(names(&out), vec!["API_URL"]);
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+    }
+
+    #[test]
+    fn reports_a_whole_object_use_through_a_binding() {
+        let out = scan("const env = process.env;\nconsole.log(env);\n");
+        assert!(out.env.is_empty());
+        assert_eq!(out.dynamic.len(), 1, "{:?}", out.dynamic);
+        assert_eq!(out.dynamic[0].expression, "env");
+        assert_eq!(out.dynamic[0].line, 2);
     }
 
     #[test]
@@ -562,6 +897,30 @@ mod tests {
         assert!(rules.is_ignored("packages/app/fixtures/a.ts"));
         assert!(!rules.is_ignored("src/keep.ts"));
         assert!(!rules.is_ignored("src/generic.ts"));
+    }
+
+    #[test]
+    fn ignore_patterns_are_gitignore_globs() {
+        let rules = Ignores::new(&[
+            "*.gen.ts".to_string(),
+            "**/fixtures/**".to_string(),
+            "src/generated".to_string(),
+        ]);
+        assert!(rules.is_ignored("src/api.gen.ts"));
+        assert!(rules.is_ignored("packages/app/fixtures/a.ts"));
+        assert!(rules.is_ignored("src/generated/drop.ts"));
+        assert!(!rules.is_ignored("src/api.ts"));
+        assert!(!rules.is_ignored("src/fixtures.ts"));
+    }
+
+    #[test]
+    fn walk_applies_glob_ignore_patterns() {
+        let dir = TempDir::new("walk-glob");
+        dir.write("src/keep.ts", "process.env.A");
+        dir.write("src/api.gen.ts", "process.env.B");
+        dir.write("packages/app/fixtures/drop.ts", "process.env.C");
+        let ignore = vec!["*.gen.ts".to_string(), "**/fixtures/**".to_string()];
+        assert_eq!(walked(&dir, &ignore), vec!["src/keep.ts"]);
     }
 
     #[test]

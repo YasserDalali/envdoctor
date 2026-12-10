@@ -25,9 +25,11 @@ pub const EXIT_ERROR: u8 = 2;
 #[derive(Debug, Default)]
 pub struct Options {
     pub root: Option<PathBuf>,
-    pub env_file: Option<PathBuf>,
+    pub env_file: Vec<PathBuf>,
     pub config_path: Option<PathBuf>,
     pub extra_ignores: Vec<String>,
+    /// Treat a file that could not be read or parsed as a failure.
+    pub strict: bool,
 }
 
 /// Resolve the settings, scan the tree and build the report.
@@ -53,33 +55,149 @@ pub fn analyze(opts: &Options) -> Result<Report, String> {
         ignores.push(pattern.clone());
     }
 
-    let (env_path, env_source, others) = resolve_env_file(&root, opts, &cfg)?;
+    let (env_paths, env_source, others) = resolve_env_files(&root, opts, &cfg)?;
 
-    let entries = envfile::parse(&std::fs::read_to_string(&env_path).map_err(|e| {
-        format!("cannot read env file `{}`: {e}", env_path.display())
-    })?);
+    let mut env_files = Vec::new();
+    for path in &env_paths {
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            format!("cannot read env file `{}`: {e}", path.display())
+        })?;
+        env_files.push(envfile::File {
+            name: scan::relative_display(&root, path),
+            entries: envfile::parse(&text),
+        });
+    }
 
     let scan = scan::scan_tree(&root, &ignores);
 
     Ok(report::build(
         &root,
-        &env_path,
+        &env_files,
         env_source,
         others,
-        &entries,
         &scan,
+        opts.strict,
     ))
 }
 
-fn resolve_env_file(
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    fn options(root: &Path, env_files: &[&str]) -> Options {
+        Options {
+            root: Some(root.to_path_buf()),
+            env_file: env_files.iter().map(PathBuf::from).collect(),
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn reads_several_env_files_in_one_run() {
+        let dir = TempDir::new("multi-env");
+        dir.write("apps/web/.env.example", "WEB_ONLY=1\n");
+        dir.write("apps/api/.env.example", "API_ONLY=1\n");
+        dir.write(
+            "apps/web/src/app.ts",
+            "process.env.WEB_ONLY;\nprocess.env.API_ONLY;\n",
+        );
+
+        let report = analyze(&options(
+            &dir.path,
+            &["apps/web/.env.example", "apps/api/.env.example"],
+        ))
+        .unwrap();
+
+        assert_eq!(
+            report.env_files,
+            vec![
+                "apps/web/.env.example".to_string(),
+                "apps/api/.env.example".to_string()
+            ]
+        );
+        assert!(report.missing.is_empty(), "{:?}", report.missing);
+        assert!(report.unused.is_empty(), "{:?}", report.unused);
+    }
+
+    #[test]
+    fn names_each_declaration_against_the_file_that_declares_it() {
+        let dir = TempDir::new("multi-env-unused");
+        dir.write("apps/web/.env.example", "WEB_ONLY=1\n");
+        dir.write("apps/api/.env.example", "\nAPI_ONLY=1\n");
+        dir.write("apps/web/src/app.ts", "process.env.WEB_ONLY;\n");
+
+        let report = analyze(&options(
+            &dir.path,
+            &["apps/web/.env.example", "apps/api/.env.example"],
+        ))
+        .unwrap();
+
+        assert!(report.missing.is_empty(), "{:?}", report.missing);
+        assert_eq!(report.unused.len(), 1, "{:?}", report.unused);
+        assert_eq!(report.unused[0].name, "API_ONLY");
+        assert_eq!(report.unused[0].file, "apps/api/.env.example");
+        assert_eq!(report.unused[0].line, 2);
+    }
+
+    #[test]
+    fn strict_turns_an_unparsed_file_into_a_failure() {
+        let dir = TempDir::new("strict");
+        dir.write(".env.example", "USED=1\n");
+        dir.write("src/app.ts", "process.env.USED;\n");
+        dir.write("src/broken.ts", "export const = ;\n");
+
+        let lenient = analyze(&Options {
+            root: Some(dir.path.clone()),
+            ..Options::default()
+        })
+        .unwrap();
+        assert!(!lenient.warnings.is_empty(), "the broken file should warn");
+        assert!(lenient.missing.is_empty());
+        assert_eq!(lenient.exit_code(), 0, "a warning alone is not a failure");
+
+        let strict = analyze(&Options {
+            root: Some(dir.path.clone()),
+            strict: true,
+            ..Options::default()
+        })
+        .unwrap();
+        assert!(strict.strict);
+        assert_eq!(strict.exit_code(), 1, "strict fails on a scan it could not finish");
+    }
+
+    #[test]
+    fn a_missing_env_file_in_the_list_is_an_error() {
+        let dir = TempDir::new("multi-env-missing");
+        dir.write("apps/web/.env.example", "WEB_ONLY=1\n");
+        let error = analyze(&options(
+            &dir.path,
+            &["apps/web/.env.example", "apps/api/.env.example"],
+        ))
+        .unwrap_err();
+        assert!(error.contains("apps/api/.env.example"), "{error}");
+    }
+}
+
+/// Every env example file this run compares against: the `--env-file` flags,
+/// the config file's list, or auto-detection.
+fn resolve_env_files(
     root: &Path,
     opts: &Options,
     cfg: &config::Config,
-) -> Result<(PathBuf, &'static str, Vec<String>), String> {
-    if let Some(p) = &opts.env_file {
-        let path = if p.is_absolute() || p.exists() { p.clone() } else { root.join(p) };
-        if !path.is_file() {
-            return Err(format!("env file `{}` not found", path.display()));
+) -> Result<(Vec<PathBuf>, &'static str, Vec<String>), String> {
+    if !opts.env_file.is_empty() {
+        let mut paths = Vec::new();
+        for given in &opts.env_file {
+            let path = if given.is_absolute() || given.exists() {
+                given.clone()
+            } else {
+                root.join(given)
+            };
+            if !path.is_file() {
+                return Err(format!("env file `{}` not found", path.display()));
+            }
+            paths.push(path);
         }
         let mut others = Vec::new();
         if let Some(choice) = envfile::detect(root) {
@@ -88,22 +206,26 @@ fn resolve_env_file(
                 others.push(other);
             }
         }
-        return Ok((path, "flag", others));
+        return Ok((paths, "flag", others));
     }
 
-    if let Some(name) = &cfg.env_file {
-        let path = root.join(name);
-        if !path.is_file() {
-            return Err(format!(
-                "env file `{name}` from envdoctor.config.json not found under `{}`",
-                root.display()
-            ));
+    if !cfg.env_file.is_empty() {
+        let mut paths = Vec::new();
+        for name in &cfg.env_file {
+            let path = root.join(name);
+            if !path.is_file() {
+                return Err(format!(
+                    "env file `{name}` from envdoctor.config.json not found under `{}`",
+                    root.display()
+                ));
+            }
+            paths.push(path);
         }
-        return Ok((path, "config", Vec::new()));
+        return Ok((paths, "config", Vec::new()));
     }
 
     match envfile::detect(root) {
-        Some(choice) => Ok((choice.path, "auto", choice.others)),
+        Some(choice) => Ok((vec![choice.path], "auto", choice.others)),
         None => Err(format!(
             "no env example file found under `{}` (looked for {}). Pass --env-file <path> to point at yours.",
             root.display(),

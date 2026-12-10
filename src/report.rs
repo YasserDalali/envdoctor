@@ -5,8 +5,8 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::envfile::Entry;
-use crate::scan::{relative_display, ScanResult};
+use crate::envfile::File;
+use crate::scan::ScanResult;
 
 /// Where a variable is used in code.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -22,10 +22,22 @@ pub struct MissingVar {
     pub occurrences: Vec<Occurrence>,
 }
 
+/// Declared in an env file with no value, which fails at runtime the same way
+/// a missing one does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EmptyVar {
+    pub name: String,
+    /// The env file that declares it.
+    pub file: String,
+    pub line: u32,
+}
+
 /// In the env example file, never used in code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UnusedVar {
     pub name: String,
+    /// The env file that declares it.
+    pub file: String,
     pub line: u32,
 }
 
@@ -41,13 +53,18 @@ pub struct DynamicAccess {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Report {
     pub root: String,
+    /// Every env file compared against, in the order they were given.
+    pub env_files: Vec<String>,
     pub env_file: String,
     /// `auto`, `flag` or `config`.
     pub env_file_source: String,
     /// Other candidate env files that exist and were not used.
     pub other_env_files: Vec<String>,
+    /// Warnings about files that could not be read or parsed fail the run.
+    pub strict: bool,
     pub files_scanned: usize,
     pub missing: Vec<MissingVar>,
+    pub empty: Vec<EmptyVar>,
     pub unused: Vec<UnusedVar>,
     pub dynamic: Vec<DynamicAccess>,
     pub warnings: Vec<String>,
@@ -56,34 +73,54 @@ pub struct Report {
 /// Compare what the code uses with what the env file declares.
 pub fn build(
     root: &Path,
-    env_file: &Path,
+    env_files: &[File],
     env_file_source: &str,
     other_env_files: Vec<String>,
-    entries: &[Entry],
     scan: &ScanResult,
+    strict: bool,
 ) -> Report {
-    let declared = declared_names(entries);
+    let declared = declared_names(env_files);
     let used = collect_used(scan);
+    let (covered, unmatched) = match_prefixes(scan, &declared);
+
+    let mut missing = find_missing(&used, &declared);
+    missing.extend(unmatched);
+    missing.sort_by(|left, right| left.name.cmp(&right.name));
 
     Report {
         root: root.display().to_string(),
-        env_file: relative_display(root, env_file),
+        env_file: file_names(env_files).join(", "),
+        env_files: file_names(env_files),
         env_file_source: env_file_source.to_string(),
         other_env_files,
+        strict,
         files_scanned: scan.files_scanned,
-        missing: find_missing(&used, &declared),
-        unused: find_unused(entries, &used),
+        missing,
+        empty: find_empty(env_files),
+        unused: find_unused(env_files, &used, &covered),
         dynamic: collect_dynamic(scan),
         warnings: scan.warnings.clone(),
     }
 }
 
-fn declared_names(entries: &[Entry]) -> BTreeSet<String> {
+/// Every name declared in any of the env files.
+fn declared_names(env_files: &[File]) -> BTreeSet<String> {
     let mut declared = BTreeSet::new();
-    for entry in entries {
-        declared.insert(entry.name.clone());
+    for file in env_files {
+        for entry in &file.entries {
+            declared.insert(entry.name.clone());
+        }
     }
     declared
+}
+
+/// The env file paths, in the order they were given.
+fn file_names(env_files: &[File]) -> Vec<String> {
+    let mut names = Vec::new();
+    for file in env_files {
+        names.push(file.name.clone());
+    }
+    names
 }
 
 /// One entry per variable name, holding every place it is used.
@@ -120,18 +157,77 @@ fn find_missing(
     missing
 }
 
-fn find_unused(entries: &[Entry], used: &BTreeMap<String, BTreeSet<Occurrence>>) -> Vec<UnusedVar> {
+fn find_unused(
+    env_files: &[File],
+    used: &BTreeMap<String, BTreeSet<Occurrence>>,
+    covered: &BTreeSet<String>,
+) -> Vec<UnusedVar> {
     let mut unused = Vec::new();
-    for entry in entries {
-        if used.contains_key(&entry.name) {
-            continue;
+    for file in env_files {
+        for entry in &file.entries {
+            // An empty declaration is already reported in EMPTY.
+            if entry.empty || used.contains_key(&entry.name) || covered.contains(&entry.name) {
+                continue;
+            }
+            unused.push(UnusedVar {
+                name: entry.name.clone(),
+                file: file.name.clone(),
+                line: entry.line,
+            });
         }
-        unused.push(UnusedVar {
-            name: entry.name.clone(),
-            line: entry.line,
-        });
     }
     unused
+}
+
+/// Names declared with no value, one entry per declaration.
+fn find_empty(env_files: &[File]) -> Vec<EmptyVar> {
+    let mut empty = Vec::new();
+    for file in env_files {
+        for entry in &file.entries {
+            if !entry.empty {
+                continue;
+            }
+            empty.push(EmptyVar {
+                name: entry.name.clone(),
+                file: file.name.clone(),
+                line: entry.line,
+            });
+        }
+    }
+    empty
+}
+
+/// A template key covers every declared name with its prefix. A prefix that
+/// matches nothing is a use envdoctor cannot satisfy, so it is reported.
+fn match_prefixes(
+    scan: &ScanResult,
+    declared: &BTreeSet<String>,
+) -> (BTreeSet<String>, Vec<MissingVar>) {
+    let mut covered = BTreeSet::new();
+    let mut unmatched = Vec::new();
+    let mut seen = BTreeSet::new();
+    for hit in &scan.prefixes {
+        if !seen.insert((hit.file.clone(), hit.line, hit.prefix.clone())) {
+            continue;
+        }
+        let mut found = false;
+        for name in declared {
+            if name.starts_with(&hit.prefix) {
+                covered.insert(name.clone());
+                found = true;
+            }
+        }
+        if !found {
+            unmatched.push(MissingVar {
+                name: format!("{}*", hit.prefix),
+                occurrences: vec![Occurrence {
+                    file: hit.file.clone(),
+                    line: hit.line,
+                }],
+            });
+        }
+    }
+    (covered, unmatched)
 }
 
 /// One entry per place, in file then line order.
@@ -155,9 +251,13 @@ fn collect_dynamic(scan: &ScanResult) -> Vec<DynamicAccess> {
 }
 
 impl Report {
-    /// 0 when MISSING is empty, 1 when it is not. This is the CI gate.
+    /// 0 when nothing needs fixing, 1 when something does. This is the CI gate.
+    /// In strict mode a warning means the scan did not finish, which fails too.
     pub fn exit_code(&self) -> u8 {
-        if self.missing.is_empty() {
+        if self.strict && !self.warnings.is_empty() {
+            return crate::EXIT_MISSING;
+        }
+        if self.missing.is_empty() && self.empty.is_empty() {
             return crate::EXIT_OK;
         }
         crate::EXIT_MISSING
@@ -171,6 +271,7 @@ impl Report {
         let mut out = String::new();
         out.push_str(&self.render_header());
         out.push_str(&self.render_missing());
+        out.push_str(&self.render_empty());
         out.push_str(&self.render_unused());
         out.push_str(&self.render_dynamic());
         out.push_str(&self.render_footer());
@@ -187,7 +288,8 @@ impl Report {
             "config" => "set in envdoctor.config.json",
             _ => "auto-detected",
         };
-        out.push_str(&format!("env file    {} ({source})\n", self.env_file));
+        let label = if self.env_files.len() > 1 { "env files" } else { "env file" };
+        out.push_str(&format!("{label:<12}{} ({source})\n", self.env_file));
         if !self.other_env_files.is_empty() {
             out.push_str(&format!(
                 "also found  {} (not used)\n",
@@ -218,6 +320,23 @@ impl Report {
         out
     }
 
+    fn render_empty(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "\nEMPTY ({})  declared with no value in {}\n",
+            self.empty.len(),
+            self.env_file
+        ));
+        if self.empty.is_empty() {
+            out.push_str("  none\n");
+            return out;
+        }
+        for var in &self.empty {
+            out.push_str(&format!("  {}  ({}:{})\n", var.name, var.file, var.line));
+        }
+        out
+    }
+
     fn render_unused(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!(
@@ -230,10 +349,7 @@ impl Report {
             return out;
         }
         for var in &self.unused {
-            out.push_str(&format!(
-                "  {}  ({}:{})\n",
-                var.name, self.env_file, var.line
-            ));
+            out.push_str(&format!("  {}  ({}:{})\n", var.name, var.file, var.line));
         }
         out
     }
@@ -290,6 +406,7 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envfile::Entry;
     use crate::scan::{DynamicHit, EnvHit};
 
     fn entries(pairs: &[(&str, u32)]) -> Vec<Entry> {
@@ -298,6 +415,7 @@ mod tests {
             out.push(Entry {
                 name: (*name).to_string(),
                 line: *line,
+                empty: false,
             });
         }
         out
@@ -327,14 +445,11 @@ mod tests {
     }
 
     fn report(entries: &[Entry], scan: &ScanResult) -> Report {
-        build(
-            Path::new("."),
-            Path::new(".env.example"),
-            "auto",
-            Vec::new(),
-            entries,
-            scan,
-        )
+        let files = vec![File {
+            name: ".env.example".to_string(),
+            entries: entries.to_vec(),
+        }];
+        build(Path::new("."), &files, "auto", Vec::new(), scan, false)
     }
 
     #[test]
@@ -379,6 +494,75 @@ mod tests {
         assert_eq!(report.missing[0].occurrences.len(), 2);
         assert_eq!(report.missing[0].occurrences[0].file, "src/a.ts");
         assert_eq!(report.missing[0].occurrences[1].file, "src/b.ts");
+    }
+
+    fn scan_with_prefixes(env: &[(&str, &str, u32)], prefixes: &[(&str, u32, &str)]) -> ScanResult {
+        let mut result = scan_of(env, &[]);
+        for (file, line, prefix) in prefixes {
+            result.prefixes.push(crate::scan::PrefixHit {
+                file: (*file).to_string(),
+                line: *line,
+                prefix: (*prefix).to_string(),
+            });
+        }
+        result
+    }
+
+    #[test]
+    fn a_key_declared_with_an_empty_value_is_reported() {
+        let declared = vec![
+            Entry {
+                name: "STRIPE_SECRET_KEY".into(),
+                line: 4,
+                empty: true,
+            },
+            Entry {
+                name: "USED".into(),
+                line: 1,
+                empty: false,
+            },
+        ];
+        let scan = scan_of(
+            &[("STRIPE_SECRET_KEY", "src/a.ts", 3), ("USED", "src/a.ts", 1)],
+            &[],
+        );
+        let report = report(&declared, &scan);
+
+        assert!(report.missing.is_empty(), "{:?}", report.missing);
+        assert_eq!(report.empty.len(), 1, "{:?}", report.empty);
+        assert_eq!(report.empty[0].name, "STRIPE_SECRET_KEY");
+        assert_eq!(report.empty[0].file, ".env.example");
+        assert_eq!(report.empty[0].line, 4);
+        assert_eq!(report.exit_code(), 1);
+        assert!(report.render().contains("EMPTY (1)"));
+    }
+
+    #[test]
+    fn a_template_prefix_covers_the_declared_names_it_matches() {
+        let scan = scan_with_prefixes(&[], &[("src/app.ts", 2, "PREFIX_")]);
+        let report = report(
+            &entries(&[("PREFIX_ONE", 1), ("PREFIX_TWO", 2), ("OTHER", 3)]),
+            &scan,
+        );
+        assert!(report.missing.is_empty(), "{:?}", report.missing);
+        assert_eq!(report.unused.len(), 1);
+        assert_eq!(report.unused[0].name, "OTHER");
+    }
+
+    #[test]
+    fn a_template_prefix_that_matches_nothing_is_reported() {
+        let scan = scan_with_prefixes(&[], &[("src/app.ts", 2, "PREFIX_")]);
+        let report = report(&entries(&[("OTHER", 1)]), &scan);
+        assert_eq!(report.missing.len(), 1);
+        assert_eq!(report.missing[0].name, "PREFIX_*");
+        assert_eq!(
+            report.missing[0].occurrences,
+            vec![Occurrence {
+                file: "src/app.ts".into(),
+                line: 2
+            }]
+        );
+        assert_eq!(report.exit_code(), 1);
     }
 
     #[test]

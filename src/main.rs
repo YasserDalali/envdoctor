@@ -14,9 +14,10 @@ struct Cli {
     #[arg(default_value = ".")]
     path: PathBuf,
 
-    /// Env example file to compare against, instead of auto-detection.
+    /// Env example file to compare against, instead of auto-detection. Repeat
+    /// the flag to compare against several files at once.
     #[arg(short = 'e', long = "env-file")]
-    env_file: Option<PathBuf>,
+    env_file: Vec<PathBuf>,
 
     /// Config file to read.
     #[arg(long = "config", default_value = "envdoctor.config.json")]
@@ -29,6 +30,11 @@ struct Cli {
     /// Print the report as JSON.
     #[arg(long)]
     json: bool,
+
+    /// Fail when a file cannot be read or parsed, so CI cannot pass on a scan
+    /// that may be incomplete.
+    #[arg(long)]
+    strict: bool,
 }
 
 fn main() -> ExitCode {
@@ -69,6 +75,7 @@ fn options_from(cli: &Cli) -> Options {
         env_file: cli.env_file.clone(),
         config_path,
         extra_ignores: Vec::new(),
+        strict: cli.strict,
     }
 }
 
