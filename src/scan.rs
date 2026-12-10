@@ -35,11 +35,22 @@ pub struct DynamicHit {
     pub reason: String,
 }
 
+/// A template key with a literal prefix, e.g. `` `PREFIX_${suffix}` ``.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixHit {
+    pub file: String,
+    pub line: u32,
+    /// The literal text before the first interpolation, e.g. `PREFIX_`.
+    pub prefix: String,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ScanResult {
     pub files_scanned: usize,
     pub env: Vec<EnvHit>,
     pub dynamic: Vec<DynamicHit>,
+    /// Template keys that may read any name with the recorded prefix.
+    pub prefixes: Vec<PrefixHit>,
     /// Files that could not be read or fully parsed.
     pub warnings: Vec<String>,
 }
@@ -49,6 +60,7 @@ pub struct ScanResult {
 pub struct FileScan {
     pub env: Vec<EnvHit>,
     pub dynamic: Vec<DynamicHit>,
+    pub prefixes: Vec<PrefixHit>,
     pub syntax_errors: usize,
 }
 
@@ -77,6 +89,7 @@ pub fn scan_tree(root: &Path, ignore: &[String]) -> ScanResult {
         }
         result.env.extend(scan.env);
         result.dynamic.extend(scan.dynamic);
+        result.prefixes.extend(scan.prefixes);
     }
 
     result
@@ -298,6 +311,14 @@ impl<'a> Finder<'a> {
         });
     }
 
+    fn add_prefix(&mut self, span: Span, prefix: &str) {
+        self.scan.prefixes.push(PrefixHit {
+            file: self.file.to_string(),
+            line: self.line_of(span.start),
+            prefix: prefix.to_string(),
+        });
+    }
+
     fn add_dynamic(&mut self, span: Span, expression: String, reason: &str) {
         self.scan.dynamic.push(DynamicHit {
             file: self.file.to_string(),
@@ -337,6 +358,8 @@ impl<'a> Finder<'a> {
                 Some(name) => self.add_env(name, member.span),
                 None => self.add_dynamic(member.span, String::new(), "key has a lone surrogate"),
             },
+            // `` process.env[`PREFIX_${x}`] ``: the literal part narrows the names it may read.
+            Expression::TemplateLiteral(template) => self.check_template_key(member, template),
             // `process.env[key]` where `const key = "NAME"` in the same file.
             Expression::Identifier(identifier) => {
                 match self.bindings.strings.get(identifier.name.as_str()) {
@@ -358,6 +381,33 @@ impl<'a> Finder<'a> {
 
         let object_span = member.object.span();
         self.done_spans.insert((object_span.start, object_span.end));
+    }
+
+    /// A template key is only as specific as its literal part: `PREFIX_` in
+    /// `` `PREFIX_${suffix}` `` says every declared name with that prefix may be
+    /// read. With no literal part at all there is nothing to check against.
+    fn check_template_key(&mut self, member: &ComputedMemberExpression, template: &TemplateLiteral) {
+        let literal = match template.quasis.first() {
+            Some(element) => quasi_text(element).unwrap_or(""),
+            None => "",
+        };
+
+        if template.expressions.is_empty() {
+            if literal.is_empty() {
+                let text = self.text_of(member.expression.span());
+                self.add_dynamic(member.span, text, "computed key, not a string literal");
+                return;
+            }
+            self.add_env(literal, member.span);
+            return;
+        }
+
+        if literal.is_empty() {
+            let text = self.text_of(member.expression.span());
+            self.add_dynamic(member.span, text, "computed key, not a string literal");
+            return;
+        }
+        self.add_prefix(member.span, literal);
     }
 
     fn check_destructuring(&mut self, declarator: &VariableDeclarator) {
@@ -426,6 +476,15 @@ fn is_env_value(expression: &Expression) -> bool {
             Expression::StaticMemberExpression(member) => return is_env_object(member),
             _ => return false,
         }
+    }
+}
+
+/// The cooked text of a template chunk, falling back to the raw text when the
+/// escape sequence is invalid.
+fn quasi_text<'a>(element: &'a TemplateElement<'a>) -> Option<&'a str> {
+    match element.value.cooked {
+        Some(cooked) => cooked.as_str(),
+        None => Some(element.value.raw.as_str()),
     }
 }
 
@@ -552,10 +611,30 @@ mod tests {
     }
 
     #[test]
-    fn reports_template_computed_access_as_dynamic() {
-        let out = scan("const v = process.env[`PREFIX_${suffix}`];\n");
-        assert!(out.env.is_empty());
+    fn reads_the_literal_prefix_of_a_template_key() {
+        let out = scan(
+            "const suffix = process.env.STAGE;\nconst url = process.env[`PREFIX_${suffix}`];\n",
+        );
+        assert_eq!(names(&out), vec!["STAGE"]);
+        assert_eq!(out.prefixes.len(), 1);
+        assert_eq!(out.prefixes[0].prefix, "PREFIX_");
+        assert_eq!(out.prefixes[0].line, 2);
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+    }
+
+    #[test]
+    fn keeps_a_template_with_no_literal_prefix_dynamic() {
+        let out = scan("process.env[`${prefix}_KEY`];\n");
+        assert!(out.prefixes.is_empty());
         assert_eq!(out.dynamic.len(), 1);
+    }
+
+    #[test]
+    fn treats_a_template_without_expressions_as_a_plain_name() {
+        let out = scan("process.env[`PLAIN_KEY`];\n");
+        assert_eq!(names(&out), vec!["PLAIN_KEY"]);
+        assert!(out.prefixes.is_empty());
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
     }
 
     #[test]

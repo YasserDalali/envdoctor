@@ -64,6 +64,11 @@ pub fn build(
 ) -> Report {
     let declared = declared_names(entries);
     let used = collect_used(scan);
+    let (covered, unmatched) = match_prefixes(scan, &declared);
+
+    let mut missing = find_missing(&used, &declared);
+    missing.extend(unmatched);
+    missing.sort_by(|left, right| left.name.cmp(&right.name));
 
     Report {
         root: root.display().to_string(),
@@ -71,8 +76,8 @@ pub fn build(
         env_file_source: env_file_source.to_string(),
         other_env_files,
         files_scanned: scan.files_scanned,
-        missing: find_missing(&used, &declared),
-        unused: find_unused(entries, &used),
+        missing,
+        unused: find_unused(entries, &used, &covered),
         dynamic: collect_dynamic(scan),
         warnings: scan.warnings.clone(),
     }
@@ -120,10 +125,14 @@ fn find_missing(
     missing
 }
 
-fn find_unused(entries: &[Entry], used: &BTreeMap<String, BTreeSet<Occurrence>>) -> Vec<UnusedVar> {
+fn find_unused(
+    entries: &[Entry],
+    used: &BTreeMap<String, BTreeSet<Occurrence>>,
+    covered: &BTreeSet<String>,
+) -> Vec<UnusedVar> {
     let mut unused = Vec::new();
     for entry in entries {
-        if used.contains_key(&entry.name) {
+        if used.contains_key(&entry.name) || covered.contains(&entry.name) {
             continue;
         }
         unused.push(UnusedVar {
@@ -132,6 +141,39 @@ fn find_unused(entries: &[Entry], used: &BTreeMap<String, BTreeSet<Occurrence>>)
         });
     }
     unused
+}
+
+/// A template key covers every declared name with its prefix. A prefix that
+/// matches nothing is a use envdoctor cannot satisfy, so it is reported.
+fn match_prefixes(
+    scan: &ScanResult,
+    declared: &BTreeSet<String>,
+) -> (BTreeSet<String>, Vec<MissingVar>) {
+    let mut covered = BTreeSet::new();
+    let mut unmatched = Vec::new();
+    let mut seen = BTreeSet::new();
+    for hit in &scan.prefixes {
+        if !seen.insert((hit.file.clone(), hit.line, hit.prefix.clone())) {
+            continue;
+        }
+        let mut found = false;
+        for name in declared {
+            if name.starts_with(&hit.prefix) {
+                covered.insert(name.clone());
+                found = true;
+            }
+        }
+        if !found {
+            unmatched.push(MissingVar {
+                name: format!("{}*", hit.prefix),
+                occurrences: vec![Occurrence {
+                    file: hit.file.clone(),
+                    line: hit.line,
+                }],
+            });
+        }
+    }
+    (covered, unmatched)
 }
 
 /// One entry per place, in file then line order.
@@ -379,6 +421,46 @@ mod tests {
         assert_eq!(report.missing[0].occurrences.len(), 2);
         assert_eq!(report.missing[0].occurrences[0].file, "src/a.ts");
         assert_eq!(report.missing[0].occurrences[1].file, "src/b.ts");
+    }
+
+    fn scan_with_prefixes(env: &[(&str, &str, u32)], prefixes: &[(&str, u32, &str)]) -> ScanResult {
+        let mut result = scan_of(env, &[]);
+        for (file, line, prefix) in prefixes {
+            result.prefixes.push(crate::scan::PrefixHit {
+                file: (*file).to_string(),
+                line: *line,
+                prefix: (*prefix).to_string(),
+            });
+        }
+        result
+    }
+
+    #[test]
+    fn a_template_prefix_covers_the_declared_names_it_matches() {
+        let scan = scan_with_prefixes(&[], &[("src/app.ts", 2, "PREFIX_")]);
+        let report = report(
+            &entries(&[("PREFIX_ONE", 1), ("PREFIX_TWO", 2), ("OTHER", 3)]),
+            &scan,
+        );
+        assert!(report.missing.is_empty(), "{:?}", report.missing);
+        assert_eq!(report.unused.len(), 1);
+        assert_eq!(report.unused[0].name, "OTHER");
+    }
+
+    #[test]
+    fn a_template_prefix_that_matches_nothing_is_reported() {
+        let scan = scan_with_prefixes(&[], &[("src/app.ts", 2, "PREFIX_")]);
+        let report = report(&entries(&[("OTHER", 1)]), &scan);
+        assert_eq!(report.missing.len(), 1);
+        assert_eq!(report.missing[0].name, "PREFIX_*");
+        assert_eq!(
+            report.missing[0].occurrences,
+            vec![Occurrence {
+                file: "src/app.ts".into(),
+                line: 2
+            }]
+        );
+        assert_eq!(report.exit_code(), 1);
     }
 
     #[test]
