@@ -14,9 +14,10 @@ struct Cli {
     #[arg(default_value = ".")]
     path: PathBuf,
 
-    /// Env example file to compare against, instead of auto-detection.
+    /// Env example file to compare against, instead of auto-detection. Repeat
+    /// the flag to compare against several files at once.
     #[arg(short = 'e', long = "env-file")]
-    env_file: Option<PathBuf>,
+    env_file: Vec<PathBuf>,
 
     /// Config file to read.
     #[arg(long = "config", default_value = "envdoctor.config.json")]

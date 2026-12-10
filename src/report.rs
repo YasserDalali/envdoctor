@@ -5,8 +5,8 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::envfile::Entry;
-use crate::scan::{relative_display, ScanResult};
+use crate::envfile::File;
+use crate::scan::ScanResult;
 
 /// Where a variable is used in code.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -26,6 +26,8 @@ pub struct MissingVar {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UnusedVar {
     pub name: String,
+    /// The env file that declares it.
+    pub file: String,
     pub line: u32,
 }
 
@@ -41,6 +43,8 @@ pub struct DynamicAccess {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Report {
     pub root: String,
+    /// Every env file compared against, in the order they were given.
+    pub env_files: Vec<String>,
     pub env_file: String,
     /// `auto`, `flag` or `config`.
     pub env_file_source: String,
@@ -56,13 +60,12 @@ pub struct Report {
 /// Compare what the code uses with what the env file declares.
 pub fn build(
     root: &Path,
-    env_file: &Path,
+    env_files: &[File],
     env_file_source: &str,
     other_env_files: Vec<String>,
-    entries: &[Entry],
     scan: &ScanResult,
 ) -> Report {
-    let declared = declared_names(entries);
+    let declared = declared_names(env_files);
     let used = collect_used(scan);
     let (covered, unmatched) = match_prefixes(scan, &declared);
 
@@ -72,23 +75,36 @@ pub fn build(
 
     Report {
         root: root.display().to_string(),
-        env_file: relative_display(root, env_file),
+        env_file: file_names(env_files).join(", "),
+        env_files: file_names(env_files),
         env_file_source: env_file_source.to_string(),
         other_env_files,
         files_scanned: scan.files_scanned,
         missing,
-        unused: find_unused(entries, &used, &covered),
+        unused: find_unused(env_files, &used, &covered),
         dynamic: collect_dynamic(scan),
         warnings: scan.warnings.clone(),
     }
 }
 
-fn declared_names(entries: &[Entry]) -> BTreeSet<String> {
+/// Every name declared in any of the env files.
+fn declared_names(env_files: &[File]) -> BTreeSet<String> {
     let mut declared = BTreeSet::new();
-    for entry in entries {
-        declared.insert(entry.name.clone());
+    for file in env_files {
+        for entry in &file.entries {
+            declared.insert(entry.name.clone());
+        }
     }
     declared
+}
+
+/// The env file paths, in the order they were given.
+fn file_names(env_files: &[File]) -> Vec<String> {
+    let mut names = Vec::new();
+    for file in env_files {
+        names.push(file.name.clone());
+    }
+    names
 }
 
 /// One entry per variable name, holding every place it is used.
@@ -126,19 +142,22 @@ fn find_missing(
 }
 
 fn find_unused(
-    entries: &[Entry],
+    env_files: &[File],
     used: &BTreeMap<String, BTreeSet<Occurrence>>,
     covered: &BTreeSet<String>,
 ) -> Vec<UnusedVar> {
     let mut unused = Vec::new();
-    for entry in entries {
-        if used.contains_key(&entry.name) || covered.contains(&entry.name) {
-            continue;
+    for file in env_files {
+        for entry in &file.entries {
+            if used.contains_key(&entry.name) || covered.contains(&entry.name) {
+                continue;
+            }
+            unused.push(UnusedVar {
+                name: entry.name.clone(),
+                file: file.name.clone(),
+                line: entry.line,
+            });
         }
-        unused.push(UnusedVar {
-            name: entry.name.clone(),
-            line: entry.line,
-        });
     }
     unused
 }
@@ -229,7 +248,8 @@ impl Report {
             "config" => "set in envdoctor.config.json",
             _ => "auto-detected",
         };
-        out.push_str(&format!("env file    {} ({source})\n", self.env_file));
+        let label = if self.env_files.len() > 1 { "env files" } else { "env file" };
+        out.push_str(&format!("{label:<12}{} ({source})\n", self.env_file));
         if !self.other_env_files.is_empty() {
             out.push_str(&format!(
                 "also found  {} (not used)\n",
@@ -272,10 +292,7 @@ impl Report {
             return out;
         }
         for var in &self.unused {
-            out.push_str(&format!(
-                "  {}  ({}:{})\n",
-                var.name, self.env_file, var.line
-            ));
+            out.push_str(&format!("  {}  ({}:{})\n", var.name, var.file, var.line));
         }
         out
     }
@@ -332,6 +349,7 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envfile::Entry;
     use crate::scan::{DynamicHit, EnvHit};
 
     fn entries(pairs: &[(&str, u32)]) -> Vec<Entry> {
@@ -369,14 +387,11 @@ mod tests {
     }
 
     fn report(entries: &[Entry], scan: &ScanResult) -> Report {
-        build(
-            Path::new("."),
-            Path::new(".env.example"),
-            "auto",
-            Vec::new(),
-            entries,
-            scan,
-        )
+        let files = vec![File {
+            name: ".env.example".to_string(),
+            entries: entries.to_vec(),
+        }];
+        build(Path::new("."), &files, "auto", Vec::new(), scan)
     }
 
     #[test]

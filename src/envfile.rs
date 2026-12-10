@@ -44,6 +44,14 @@ pub fn detect(root: &Path) -> Option<Choice> {
     })
 }
 
+/// One env example file and the keys it declares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct File {
+    /// Path as displayed, relative to the scan root.
+    pub name: String,
+    pub entries: Vec<Entry>,
+}
+
 /// One `KEY=value` line of an env file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {

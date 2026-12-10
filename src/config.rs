@@ -2,19 +2,40 @@
 
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 #[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
 pub struct Config {
-    /// Path to the env example file, relative to the scan root.
-    #[serde(default, rename = "envFile", alias = "env_file")]
-    pub env_file: Option<String>,
+    /// Paths to the env example files, relative to the scan root. One string or
+    /// a list of them, so a repo with one example per package fits in one file.
+    #[serde(
+        default,
+        rename = "envFile",
+        alias = "env_file",
+        deserialize_with = "one_or_many"
+    )]
+    pub env_file: Vec<String>,
     /// Directory to scan.
     #[serde(default)]
     pub root: Option<String>,
     /// Extra gitignore-style patterns to skip, on top of the built-in list.
     #[serde(default)]
     pub ignore: Vec<String>,
+}
+
+/// Accept `"envFile": "a"` and `"envFile": ["a", "b"]`.
+fn one_or_many<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+
+    Ok(match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::One(name) => vec![name],
+        OneOrMany::Many(names) => names,
+    })
 }
 
 /// Load the config file. A missing file is not an error; a malformed one is.
@@ -42,7 +63,7 @@ mod tests {
             r#"{ "envFile": ".env.sample", "root": "app", "ignore": ["fixtures/**"] }"#,
         );
         let cfg = load(&dir.path.join("envdoctor.config.json")).unwrap().unwrap();
-        assert_eq!(cfg.env_file.as_deref(), Some(".env.sample"));
+        assert_eq!(cfg.env_file, vec![".env.sample".to_string()]);
         assert_eq!(cfg.root.as_deref(), Some("app"));
         assert_eq!(cfg.ignore, vec!["fixtures/**".to_string()]);
     }
@@ -52,7 +73,24 @@ mod tests {
         let dir = TempDir::new("cfg-snake");
         dir.write("envdoctor.config.json", r#"{ "env_file": ".env.dist" }"#);
         let cfg = load(&dir.path.join("envdoctor.config.json")).unwrap().unwrap();
-        assert_eq!(cfg.env_file.as_deref(), Some(".env.dist"));
+        assert_eq!(cfg.env_file, vec![".env.dist".to_string()]);
+    }
+
+    #[test]
+    fn accepts_a_list_of_env_files() {
+        let dir = TempDir::new("cfg-env-list");
+        dir.write(
+            "envdoctor.config.json",
+            r#"{ "envFile": ["apps/web/.env.example", "apps/api/.env.example"] }"#,
+        );
+        let cfg = load(&dir.path.join("envdoctor.config.json")).unwrap().unwrap();
+        assert_eq!(
+            cfg.env_file,
+            vec![
+                "apps/web/.env.example".to_string(),
+                "apps/api/.env.example".to_string()
+            ]
+        );
     }
 
     #[test]
