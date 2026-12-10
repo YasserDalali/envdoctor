@@ -534,8 +534,21 @@ impl<'a> Finder<'a> {
             };
             self.add_env(&name, property.span);
         }
-        if pattern.rest.is_some() {
-            self.add_dynamic(init.span(), "…rest".to_string(), "rest destructuring");
+        if let Some(rest) = &pattern.rest {
+            // `const { A, ...rest } = process.env`: `rest` may read any name the
+            // pattern does not list, so name the binding instead of saying
+            // "dynamic" and leaving the reader to guess what it covers.
+            let binding = match &rest.argument {
+                BindingPattern::BindingIdentifier(identifier) => {
+                    identifier.name.as_str().to_string()
+                }
+                _ => "…rest".to_string(),
+            };
+            self.add_dynamic(
+                rest.span,
+                binding,
+                "rest destructuring, may read any other declared name",
+            );
         }
 
         let init_span = init.span();
@@ -701,6 +714,20 @@ mod tests {
     fn detects_destructuring_from_import_meta_env() {
         let out = scan("const { VITE_A, VITE_B } = import.meta.env;\n");
         assert_eq!(names(&out), vec!["VITE_A", "VITE_B"]);
+    }
+
+    #[test]
+    fn names_the_rest_binding_of_a_destructuring() {
+        let out = scan("const { STRIPE_SECRET_KEY, ...rest } = process.env;\n");
+        assert_eq!(names(&out), vec!["STRIPE_SECRET_KEY"]);
+        assert_eq!(out.dynamic.len(), 1, "{:?}", out.dynamic);
+        assert_eq!(out.dynamic[0].expression, "rest");
+        assert_eq!(out.dynamic[0].line, 1);
+        assert!(
+            out.dynamic[0].reason.contains("may read any other declared name"),
+            "{:?}",
+            out.dynamic[0].reason
+        );
     }
 
     #[test]
