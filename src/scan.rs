@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use ignore::WalkBuilder;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::{Match, WalkBuilder};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::walk::{walk_member_expression, walk_variable_declaration, walk_variable_declarator};
@@ -150,7 +151,13 @@ fn keep_entry(entry: &ignore::DirEntry, root: &Path, rules: &Ignores) -> bool {
         }
     }
 
-    !rules.is_ignored(&relative_display(root, entry.path()))
+    let relative = relative_display(root, entry.path());
+    let ignored = if is_dir {
+        rules.is_ignored_kind(&relative, true)
+    } else {
+        rules.is_ignored(&relative)
+    };
+    !ignored
 }
 
 fn has_source_ext(path: &Path) -> bool {
@@ -162,46 +169,42 @@ fn has_source_ext(path: &Path) -> bool {
     SOURCE_EXTS.contains(&ext.as_str())
 }
 
-/// Patterns from envdoctor.config.json. An entry is a directory name or a path
-/// prefix, e.g. "fixtures" or "src/generated".
+/// Patterns from envdoctor.config.json, with the same syntax as a `.gitignore`
+/// file: `fixtures`, `src/generated/`, `*.gen.ts`, `**/fixtures/**`.
 struct Ignores {
-    patterns: Vec<String>,
+    matcher: Gitignore,
 }
 
 impl Ignores {
     fn new(patterns: &[String]) -> Self {
-        let mut cleaned = Vec::new();
+        let mut builder = GitignoreBuilder::new("");
         for pattern in patterns {
-            let mut text = pattern.trim();
-            if let Some(rest) = text.strip_prefix("./") {
-                text = rest;
+            let text = pattern.trim();
+            let text = text.strip_prefix("./").unwrap_or(text);
+            if text.is_empty() {
+                continue;
             }
-            if let Some(rest) = text.strip_suffix("/**") {
-                text = rest;
-            }
-            text = text.trim_end_matches('/');
-            if !text.is_empty() {
-                cleaned.push(text.to_string());
-            }
+            // A bad glob is dropped, as a bad line in a .gitignore file is.
+            let _ = builder.add_line(None, text);
         }
-        Self { patterns: cleaned }
+        let matcher = builder.build().unwrap_or_else(|_| Gitignore::empty());
+        Self { matcher }
     }
 
     fn is_ignored(&self, relative: &str) -> bool {
-        for pattern in &self.patterns {
-            if relative == pattern {
-                return true;
-            }
-            if relative.starts_with(pattern) && relative[pattern.len()..].starts_with('/') {
-                return true;
-            }
-            for part in relative.split('/') {
-                if part == pattern {
-                    return true;
-                }
-            }
+        self.is_ignored_kind(relative, false)
+    }
+
+    /// `matched_path_or_any_parents` is what makes a directory pattern like
+    /// `fixtures` skip everything under it, at any depth.
+    fn is_ignored_kind(&self, relative: &str, is_dir: bool) -> bool {
+        if relative.is_empty() {
+            return false;
         }
-        false
+        matches!(
+            self.matcher.matched_path_or_any_parents(relative, is_dir),
+            Match::Ignore(_)
+        )
     }
 }
 
@@ -867,6 +870,30 @@ mod tests {
         assert!(rules.is_ignored("packages/app/fixtures/a.ts"));
         assert!(!rules.is_ignored("src/keep.ts"));
         assert!(!rules.is_ignored("src/generic.ts"));
+    }
+
+    #[test]
+    fn ignore_patterns_are_gitignore_globs() {
+        let rules = Ignores::new(&[
+            "*.gen.ts".to_string(),
+            "**/fixtures/**".to_string(),
+            "src/generated".to_string(),
+        ]);
+        assert!(rules.is_ignored("src/api.gen.ts"));
+        assert!(rules.is_ignored("packages/app/fixtures/a.ts"));
+        assert!(rules.is_ignored("src/generated/drop.ts"));
+        assert!(!rules.is_ignored("src/api.ts"));
+        assert!(!rules.is_ignored("src/fixtures.ts"));
+    }
+
+    #[test]
+    fn walk_applies_glob_ignore_patterns() {
+        let dir = TempDir::new("walk-glob");
+        dir.write("src/keep.ts", "process.env.A");
+        dir.write("src/api.gen.ts", "process.env.B");
+        dir.write("packages/app/fixtures/drop.ts", "process.env.C");
+        let ignore = vec!["*.gen.ts".to_string(), "**/fixtures/**".to_string()];
+        assert_eq!(walked(&dir, &ignore), vec!["src/keep.ts"]);
     }
 
     #[test]
