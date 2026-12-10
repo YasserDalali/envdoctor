@@ -288,6 +288,16 @@
     ],
     "facts": "The JavaScript port is the same tool: same walk, same report, TypeScript's compiler as the parser, and its output diffs clean against the Rust binary on the corpus. 39 unit tests. Reproduce: see the bench/rust-vs-javascript branch (bench/make-corpus.py, then bench/bench.mjs)."
   },
+  "cto": {
+    "kicker": "for teams",
+    "right": "ci · one binary · mit",
+    "title": "Let CI catch the key nobody declared.",
+    "body": "One command in every repo: a missing key stops the build, not the first customer.",
+    "command": "cargo install envdoctor",
+    "note": "exit 1 on MISSING · 3,000 files in 0.29 s",
+    "link": "github.com/YasserDalali/envdoctor",
+    "alt": "For teams: put the env check in CI, before a missing key reaches production"
+  },
   "footer": {
     "status": "0.1.0",
     "note": "MIT · 39 tests · not done yet: issues #1 to #10"
