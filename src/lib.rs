@@ -28,6 +28,8 @@ pub struct Options {
     pub env_file: Vec<PathBuf>,
     pub config_path: Option<PathBuf>,
     pub extra_ignores: Vec<String>,
+    /// Treat a file that could not be read or parsed as a failure.
+    pub strict: bool,
 }
 
 /// Resolve the settings, scan the tree and build the report.
@@ -68,7 +70,14 @@ pub fn analyze(opts: &Options) -> Result<Report, String> {
 
     let scan = scan::scan_tree(&root, &ignores);
 
-    Ok(report::build(&root, &env_files, env_source, others, &scan))
+    Ok(report::build(
+        &root,
+        &env_files,
+        env_source,
+        others,
+        &scan,
+        opts.strict,
+    ))
 }
 
 #[cfg(test)]
@@ -129,6 +138,32 @@ mod tests {
         assert_eq!(report.unused[0].name, "API_ONLY");
         assert_eq!(report.unused[0].file, "apps/api/.env.example");
         assert_eq!(report.unused[0].line, 2);
+    }
+
+    #[test]
+    fn strict_turns_an_unparsed_file_into_a_failure() {
+        let dir = TempDir::new("strict");
+        dir.write(".env.example", "USED=1\n");
+        dir.write("src/app.ts", "process.env.USED;\n");
+        dir.write("src/broken.ts", "export const = ;\n");
+
+        let lenient = analyze(&Options {
+            root: Some(dir.path.clone()),
+            ..Options::default()
+        })
+        .unwrap();
+        assert!(!lenient.warnings.is_empty(), "the broken file should warn");
+        assert!(lenient.missing.is_empty());
+        assert_eq!(lenient.exit_code(), 0, "a warning alone is not a failure");
+
+        let strict = analyze(&Options {
+            root: Some(dir.path.clone()),
+            strict: true,
+            ..Options::default()
+        })
+        .unwrap();
+        assert!(strict.strict);
+        assert_eq!(strict.exit_code(), 1, "strict fails on a scan it could not finish");
     }
 
     #[test]

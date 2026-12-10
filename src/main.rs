@@ -30,6 +30,11 @@ struct Cli {
     /// Print the report as JSON.
     #[arg(long)]
     json: bool,
+
+    /// Fail when a file cannot be read or parsed, so CI cannot pass on a scan
+    /// that may be incomplete.
+    #[arg(long)]
+    strict: bool,
 }
 
 fn main() -> ExitCode {
@@ -70,6 +75,7 @@ fn options_from(cli: &Cli) -> Options {
         env_file: cli.env_file.clone(),
         config_path,
         extra_ignores: Vec::new(),
+        strict: cli.strict,
     }
 }
 

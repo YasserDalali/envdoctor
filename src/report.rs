@@ -60,6 +60,8 @@ pub struct Report {
     pub env_file_source: String,
     /// Other candidate env files that exist and were not used.
     pub other_env_files: Vec<String>,
+    /// Warnings about files that could not be read or parsed fail the run.
+    pub strict: bool,
     pub files_scanned: usize,
     pub missing: Vec<MissingVar>,
     pub empty: Vec<EmptyVar>,
@@ -75,6 +77,7 @@ pub fn build(
     env_file_source: &str,
     other_env_files: Vec<String>,
     scan: &ScanResult,
+    strict: bool,
 ) -> Report {
     let declared = declared_names(env_files);
     let used = collect_used(scan);
@@ -90,6 +93,7 @@ pub fn build(
         env_files: file_names(env_files),
         env_file_source: env_file_source.to_string(),
         other_env_files,
+        strict,
         files_scanned: scan.files_scanned,
         missing,
         empty: find_empty(env_files),
@@ -248,7 +252,11 @@ fn collect_dynamic(scan: &ScanResult) -> Vec<DynamicAccess> {
 
 impl Report {
     /// 0 when nothing needs fixing, 1 when something does. This is the CI gate.
+    /// In strict mode a warning means the scan did not finish, which fails too.
     pub fn exit_code(&self) -> u8 {
+        if self.strict && !self.warnings.is_empty() {
+            return crate::EXIT_MISSING;
+        }
         if self.missing.is_empty() && self.empty.is_empty() {
             return crate::EXIT_OK;
         }
@@ -441,7 +449,7 @@ mod tests {
             name: ".env.example".to_string(),
             entries: entries.to_vec(),
         }];
-        build(Path::new("."), &files, "auto", Vec::new(), scan)
+        build(Path::new("."), &files, "auto", Vec::new(), scan, false)
     }
 
     #[test]
