@@ -84,8 +84,16 @@ Optional envdoctor.config.json, in the directory you run from:
 {
   "envFile": ".env.sample",
   "root": ".",
-  "ignore": ["fixtures", "src/generated"]
+  "ignore": ["fixtures", "src/generated"],
+  "emptyKeys": "fail"
 }
+```
+
+A key declared with an empty value fails the run, the same as a missing one. Keep it a warning instead:
+
+```bash
+# or set "emptyKeys": "warn" in envdoctor.config.json
+envdoctor --empty warn
 ```
 
 In CI, fail the build when a name is used but not declared:

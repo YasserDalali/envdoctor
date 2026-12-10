@@ -234,8 +234,17 @@
         "lang": "json",
         "items": [
           [
-            "{\n  \"envFile\": \".env.sample\",\n  \"root\": \".\",\n  \"ignore\": [\"fixtures\", \"src/generated\"]\n}",
+            "{\n  \"envFile\": \".env.sample\",\n  \"root\": \".\",\n  \"ignore\": [\"fixtures\", \"src/generated\"],\n  \"emptyKeys\": \"fail\"\n}",
             ""
+          ]
+        ]
+      },
+      {
+        "lead": "A key declared with an empty value fails the run, the same as a missing one. Keep it a warning instead:",
+        "items": [
+          [
+            "envdoctor --empty warn",
+            "or set \"emptyKeys\": \"warn\" in envdoctor.config.json"
           ]
         ]
       },
