@@ -211,6 +211,8 @@ impl Ignores {
 struct Bindings {
     /// `const key = "NAME"`: a string constant that may be used as a computed key.
     strings: BTreeMap<String, String>,
+    /// `const env = process.env`: a local name for the env object itself.
+    env_aliases: BTreeSet<String>,
 }
 
 impl Bindings {
@@ -218,6 +220,33 @@ impl Bindings {
         let mut bindings = Self::default();
         bindings.visit_program(program);
         bindings
+    }
+
+    /// True when this member is the env object itself: `process.env`,
+    /// `import.meta.env`, or a local name bound to one of them.
+    fn is_env_object(&self, member: &StaticMemberExpression) -> bool {
+        if member.property.name.as_str() != "env" {
+            return false;
+        }
+        match &member.object {
+            Expression::Identifier(identifier) => {
+                identifier.name.as_str() == "process"
+                    || self.env_aliases.contains(identifier.name.as_str())
+            }
+            Expression::ImportMeta(_) => true,
+            _ => false,
+        }
+    }
+
+    /// True when the expression is the env object itself, parentheses allowed.
+    fn is_env_value(&self, expression: &Expression) -> bool {
+        match expression.get_inner_expression() {
+            Expression::Identifier(identifier) => {
+                self.env_aliases.contains(identifier.name.as_str())
+            }
+            Expression::StaticMemberExpression(member) => self.is_env_object(member),
+            _ => false,
+        }
     }
 }
 
@@ -230,10 +259,14 @@ impl<'a> Visit<'a> for Bindings {
                 else {
                     continue;
                 };
+                let name = identifier.name.as_str().to_string();
+                if self.is_env_value(init) {
+                    self.env_aliases.insert(name);
+                    continue;
+                }
                 if let Expression::StringLiteral(literal) = init.get_inner_expression() {
                     if let Some(text) = literal.value.as_str() {
-                        self.strings
-                            .insert(identifier.name.as_str().to_string(), text.to_string());
+                        self.strings.insert(name, text.to_string());
                     }
                 }
             }
@@ -330,7 +363,7 @@ impl<'a> Finder<'a> {
 
     fn check_static(&mut self, member: &StaticMemberExpression) {
         // `process.env` on its own, as in Object.keys(process.env).
-        if is_env_object(member) {
+        if self.bindings.is_env_object(member) {
             let key = (member.span.start, member.span.end);
             if !self.done_spans.contains(&key) {
                 let text = self.text_of(member.span);
@@ -339,7 +372,7 @@ impl<'a> Finder<'a> {
             return;
         }
 
-        if !is_env_value(&member.object) {
+        if !self.bindings.is_env_value(&member.object) {
             return;
         }
         let name = member.property.name.as_str().to_string();
@@ -349,7 +382,7 @@ impl<'a> Finder<'a> {
     }
 
     fn check_computed(&mut self, member: &ComputedMemberExpression) {
-        if !is_env_value(&member.object) {
+        if !self.bindings.is_env_value(&member.object) {
             return;
         }
 
@@ -410,6 +443,21 @@ impl<'a> Finder<'a> {
         self.add_prefix(member.span, literal);
     }
 
+    /// `const env = process.env` binds the env object to a local name. The
+    /// binding itself is not a use of the object, so it is not reported as one;
+    /// the reads on that name are followed instead.
+    fn check_alias(&mut self, declarator: &VariableDeclarator) {
+        let Some(init) = &declarator.init else { return };
+        if !matches!(&declarator.id, BindingPattern::BindingIdentifier(_)) {
+            return;
+        }
+        if !self.bindings.is_env_value(init) {
+            return;
+        }
+        let span = init.span();
+        self.done_spans.insert((span.start, span.end));
+    }
+
     fn check_destructuring(&mut self, declarator: &VariableDeclarator) {
         let pattern = match &declarator.id {
             BindingPattern::ObjectPattern(pattern) => pattern,
@@ -419,7 +467,7 @@ impl<'a> Finder<'a> {
             Some(init) => init,
             None => return,
         };
-        if !is_env_value(init) {
+        if !self.bindings.is_env_value(init) {
             return;
         }
 
@@ -450,32 +498,25 @@ impl<'a> Visit<'a> for Finder<'a> {
     }
 
     fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        self.check_alias(declarator);
         self.check_destructuring(declarator);
         walk_variable_declarator(self, declarator);
     }
-}
 
-/// True when this member is the env object itself: `process.env` or `import.meta.env`.
-fn is_env_object(member: &StaticMemberExpression) -> bool {
-    if member.property.name.as_str() != "env" {
-        return false;
-    }
-    match &member.object {
-        Expression::Identifier(identifier) => identifier.name.as_str() == "process",
-        Expression::ImportMeta(_) => true,
-        _ => false,
-    }
-}
-
-/// True when the expression is `process.env` or `import.meta.env`, parentheses allowed.
-fn is_env_value(expression: &Expression) -> bool {
-    let mut current = expression;
-    loop {
-        match current {
-            Expression::ParenthesizedExpression(inner) => current = &inner.expression,
-            Expression::StaticMemberExpression(member) => return is_env_object(member),
-            _ => return false,
+    /// A local name bound to the env object, used without a member read, is a
+    /// whole-object use like `process.env` on its own.
+    fn visit_identifier_reference(&mut self, identifier: &IdentifierReference<'a>) {
+        let name = identifier.name.as_str();
+        if !self.bindings.env_aliases.contains(name) {
+            return;
         }
+        if self
+            .done_spans
+            .contains(&(identifier.span.start, identifier.span.end))
+        {
+            return;
+        }
+        self.add_dynamic(identifier.span, name.to_string(), "the whole env object is used");
     }
 }
 
@@ -635,6 +676,30 @@ mod tests {
         assert_eq!(names(&out), vec!["PLAIN_KEY"]);
         assert!(out.prefixes.is_empty());
         assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+    }
+
+    #[test]
+    fn follows_a_local_binding_of_the_env_object() {
+        let out = scan("const env = process.env;\nconst key = env.STRIPE_SECRET_KEY;\n");
+        assert_eq!(names(&out), vec!["STRIPE_SECRET_KEY"]);
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+        assert_eq!(out.env[0].line, 2);
+    }
+
+    #[test]
+    fn follows_a_local_binding_through_destructuring() {
+        let out = scan("const env = process.env;\nconst { API_URL } = env;\n");
+        assert_eq!(names(&out), vec!["API_URL"]);
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+    }
+
+    #[test]
+    fn reports_a_whole_object_use_through_a_binding() {
+        let out = scan("const env = process.env;\nconsole.log(env);\n");
+        assert!(out.env.is_empty());
+        assert_eq!(out.dynamic.len(), 1, "{:?}", out.dynamic);
+        assert_eq!(out.dynamic[0].expression, "env");
+        assert_eq!(out.dynamic[0].line, 2);
     }
 
     #[test]
