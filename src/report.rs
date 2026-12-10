@@ -1,0 +1,431 @@
+//! Turning hits into the three lists, and printing them.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use serde::Serialize;
+
+use crate::envfile::Entry;
+use crate::scan::{relative_display, ScanResult};
+
+/// Where a variable is used in code.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Occurrence {
+    pub file: String,
+    pub line: u32,
+}
+
+/// Used in code, absent from the env example file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MissingVar {
+    pub name: String,
+    pub occurrences: Vec<Occurrence>,
+}
+
+/// In the env example file, never used in code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnusedVar {
+    pub name: String,
+    pub line: u32,
+}
+
+/// An access envdoctor cannot resolve statically.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DynamicAccess {
+    pub file: String,
+    pub line: u32,
+    pub expression: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Report {
+    pub root: String,
+    pub env_file: String,
+    /// `auto`, `flag` or `config`.
+    pub env_file_source: String,
+    /// Other candidate env files that exist and were not used.
+    pub other_env_files: Vec<String>,
+    pub files_scanned: usize,
+    pub missing: Vec<MissingVar>,
+    pub unused: Vec<UnusedVar>,
+    pub dynamic: Vec<DynamicAccess>,
+    pub warnings: Vec<String>,
+}
+
+/// Compare what the code uses with what the env file declares.
+pub fn build(
+    root: &Path,
+    env_file: &Path,
+    env_file_source: &str,
+    other_env_files: Vec<String>,
+    entries: &[Entry],
+    scan: &ScanResult,
+) -> Report {
+    let declared = declared_names(entries);
+    let used = collect_used(scan);
+
+    Report {
+        root: root.display().to_string(),
+        env_file: relative_display(root, env_file),
+        env_file_source: env_file_source.to_string(),
+        other_env_files,
+        files_scanned: scan.files_scanned,
+        missing: find_missing(&used, &declared),
+        unused: find_unused(entries, &used),
+        dynamic: collect_dynamic(scan),
+        warnings: scan.warnings.clone(),
+    }
+}
+
+fn declared_names(entries: &[Entry]) -> BTreeSet<String> {
+    let mut declared = BTreeSet::new();
+    for entry in entries {
+        declared.insert(entry.name.clone());
+    }
+    declared
+}
+
+/// One entry per variable name, holding every place it is used.
+fn collect_used(scan: &ScanResult) -> BTreeMap<String, BTreeSet<Occurrence>> {
+    let mut used: BTreeMap<String, BTreeSet<Occurrence>> = BTreeMap::new();
+    for hit in &scan.env {
+        let place = Occurrence {
+            file: hit.file.clone(),
+            line: hit.line,
+        };
+        used.entry(hit.name.clone()).or_default().insert(place);
+    }
+    used
+}
+
+fn find_missing(
+    used: &BTreeMap<String, BTreeSet<Occurrence>>,
+    declared: &BTreeSet<String>,
+) -> Vec<MissingVar> {
+    let mut missing = Vec::new();
+    for (name, places) in used {
+        if declared.contains(name) {
+            continue;
+        }
+        let mut occurrences = Vec::new();
+        for place in places {
+            occurrences.push(place.clone());
+        }
+        missing.push(MissingVar {
+            name: name.clone(),
+            occurrences,
+        });
+    }
+    missing
+}
+
+fn find_unused(entries: &[Entry], used: &BTreeMap<String, BTreeSet<Occurrence>>) -> Vec<UnusedVar> {
+    let mut unused = Vec::new();
+    for entry in entries {
+        if used.contains_key(&entry.name) {
+            continue;
+        }
+        unused.push(UnusedVar {
+            name: entry.name.clone(),
+            line: entry.line,
+        });
+    }
+    unused
+}
+
+/// One entry per place, in file then line order.
+fn collect_dynamic(scan: &ScanResult) -> Vec<DynamicAccess> {
+    let mut seen = BTreeSet::new();
+    let mut dynamic = Vec::new();
+    for hit in &scan.dynamic {
+        let key = (hit.file.clone(), hit.line, hit.expression.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        dynamic.push(DynamicAccess {
+            file: hit.file.clone(),
+            line: hit.line,
+            expression: hit.expression.clone(),
+            reason: hit.reason.clone(),
+        });
+    }
+    dynamic.sort_by(|left, right| (&left.file, left.line).cmp(&(&right.file, right.line)));
+    dynamic
+}
+
+impl Report {
+    /// 0 when MISSING is empty, 1 when it is not. This is the CI gate.
+    pub fn exit_code(&self) -> u8 {
+        if self.missing.is_empty() {
+            return crate::EXIT_OK;
+        }
+        crate::EXIT_MISSING
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("report is always serializable")
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&self.render_header());
+        out.push_str(&self.render_missing());
+        out.push_str(&self.render_unused());
+        out.push_str(&self.render_dynamic());
+        out.push_str(&self.render_footer());
+        out
+    }
+
+    fn render_header(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("envdoctor {}\n\n", env!("CARGO_PKG_VERSION")));
+        out.push_str(&format!("root        {}\n", self.root));
+
+        let source = match self.env_file_source.as_str() {
+            "flag" => "set with --env-file",
+            "config" => "set in envdoctor.config.json",
+            _ => "auto-detected",
+        };
+        out.push_str(&format!("env file    {} ({source})\n", self.env_file));
+        if !self.other_env_files.is_empty() {
+            out.push_str(&format!(
+                "also found  {} (not used)\n",
+                self.other_env_files.join(", ")
+            ));
+        }
+        out.push_str(&format!("scanned     {} JS/TS files\n", self.files_scanned));
+        out
+    }
+
+    fn render_missing(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "\nMISSING ({})  used in code, not in {}\n",
+            self.missing.len(),
+            self.env_file
+        ));
+        if self.missing.is_empty() {
+            out.push_str("  none\n");
+            return out;
+        }
+        for var in &self.missing {
+            out.push_str(&format!("  {}\n", var.name));
+            for place in &var.occurrences {
+                out.push_str(&format!("    {}:{}\n", place.file, place.line));
+            }
+        }
+        out
+    }
+
+    fn render_unused(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "\nUNUSED ({})  in {}, never used in code\n",
+            self.unused.len(),
+            self.env_file
+        ));
+        if self.unused.is_empty() {
+            out.push_str("  none\n");
+            return out;
+        }
+        for var in &self.unused {
+            out.push_str(&format!(
+                "  {}  ({}:{})\n",
+                var.name, self.env_file, var.line
+            ));
+        }
+        out
+    }
+
+    fn render_dynamic(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "\nDYNAMIC ({})  cannot be verified\n",
+            self.dynamic.len()
+        ));
+        if self.dynamic.is_empty() {
+            out.push_str("  none\n");
+            return out;
+        }
+        for access in &self.dynamic {
+            out.push_str(&format!(
+                "  {}:{}  {}  ({})\n",
+                access.file, access.line, access.expression, access.reason
+            ));
+        }
+        out
+    }
+
+    fn render_footer(&self) -> String {
+        let mut out = String::new();
+        for warning in &self.warnings {
+            out.push_str(&format!("\nwarning: {warning}"));
+        }
+        if !self.warnings.is_empty() {
+            out.push('\n');
+        }
+        out.push('\n');
+
+        if self.missing.is_empty() {
+            out.push_str("No missing environment variables.\n");
+            return out;
+        }
+        if self.missing.len() == 1 {
+            out.push_str(&format!(
+                "1 missing environment variable. Add it to {}.\n",
+                self.env_file
+            ));
+            return out;
+        }
+        out.push_str(&format!(
+            "{} missing environment variables. Add them to {}.\n",
+            self.missing.len(),
+            self.env_file
+        ));
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::{DynamicHit, EnvHit};
+
+    fn entries(pairs: &[(&str, u32)]) -> Vec<Entry> {
+        let mut out = Vec::new();
+        for (name, line) in pairs {
+            out.push(Entry {
+                name: (*name).to_string(),
+                line: *line,
+            });
+        }
+        out
+    }
+
+    fn scan_of(env: &[(&str, &str, u32)], dynamic: &[(&str, u32, &str)]) -> ScanResult {
+        let mut result = ScanResult {
+            files_scanned: 3,
+            ..ScanResult::default()
+        };
+        for (name, file, line) in env {
+            result.env.push(EnvHit {
+                file: (*file).to_string(),
+                line: *line,
+                name: (*name).to_string(),
+            });
+        }
+        for (file, line, expression) in dynamic {
+            result.dynamic.push(DynamicHit {
+                file: (*file).to_string(),
+                line: *line,
+                expression: (*expression).to_string(),
+                reason: "computed key, not a string literal".to_string(),
+            });
+        }
+        result
+    }
+
+    fn report(entries: &[Entry], scan: &ScanResult) -> Report {
+        build(
+            Path::new("."),
+            Path::new(".env.example"),
+            "auto",
+            Vec::new(),
+            entries,
+            scan,
+        )
+    }
+
+    #[test]
+    fn splits_used_and_declared_into_the_three_lists() {
+        let declared = entries(&[("API_URL", 1), ("LEGACY_FLAG", 2), ("PORT", 3)]);
+        let scan = scan_of(
+            &[("API_URL", "src/a.ts", 3), ("STRIPE_KEY", "src/b.ts", 7)],
+            &[("src/c.ts", 9, "name")],
+        );
+        let report = report(&declared, &scan);
+
+        assert_eq!(report.missing.len(), 1);
+        assert_eq!(report.missing[0].name, "STRIPE_KEY");
+        assert_eq!(
+            report.missing[0].occurrences,
+            vec![Occurrence {
+                file: "src/b.ts".into(),
+                line: 7
+            }]
+        );
+
+        assert_eq!(report.unused.len(), 2);
+        assert_eq!(report.unused[0].name, "LEGACY_FLAG");
+        assert_eq!(report.unused[0].line, 2);
+        assert_eq!(report.unused[1].name, "PORT");
+
+        assert_eq!(report.dynamic.len(), 1);
+        assert_eq!(report.dynamic[0].expression, "name");
+    }
+
+    #[test]
+    fn groups_repeated_uses_and_sorts_them() {
+        let scan = scan_of(
+            &[
+                ("KEY", "src/b.ts", 9),
+                ("KEY", "src/a.ts", 4),
+                ("KEY", "src/a.ts", 4),
+            ],
+            &[],
+        );
+        let report = report(&entries(&[]), &scan);
+        assert_eq!(report.missing[0].occurrences.len(), 2);
+        assert_eq!(report.missing[0].occurrences[0].file, "src/a.ts");
+        assert_eq!(report.missing[0].occurrences[1].file, "src/b.ts");
+    }
+
+    #[test]
+    fn exit_code_is_zero_when_nothing_is_missing() {
+        let scan = scan_of(&[("API_URL", "src/a.ts", 1)], &[]);
+        let report = report(&entries(&[("API_URL", 1), ("UNUSED_ONE", 2)]), &scan);
+        assert!(report.missing.is_empty());
+        assert_eq!(report.unused.len(), 1, "unused alone must not fail a build");
+        assert_eq!(report.exit_code(), 0);
+    }
+
+    #[test]
+    fn exit_code_is_one_when_something_is_missing() {
+        let scan = scan_of(&[("STRIPE_KEY", "src/a.ts", 1)], &[]);
+        let report = report(&entries(&[]), &scan);
+        assert_eq!(report.exit_code(), 1);
+    }
+
+    #[test]
+    fn exit_code_ignores_dynamic_access() {
+        let scan = scan_of(&[], &[("src/a.ts", 1, "name")]);
+        let report = report(&entries(&[("A", 1)]), &scan);
+        assert_eq!(report.exit_code(), 0);
+    }
+
+    #[test]
+    fn json_carries_the_three_lists_and_the_env_file() {
+        let scan = scan_of(&[("STRIPE_KEY", "src/a.ts", 3)], &[("src/b.ts", 8, "name")]);
+        let json = report(&entries(&[("OLD", 4)]), &scan).to_json();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["env_file"], ".env.example");
+        assert_eq!(value["env_file_source"], "auto");
+        assert_eq!(value["missing"][0]["name"], "STRIPE_KEY");
+        assert_eq!(value["missing"][0]["occurrences"][0]["line"], 3);
+        assert_eq!(value["unused"][0]["name"], "OLD");
+        assert_eq!(value["dynamic"][0]["expression"], "name");
+        assert_eq!(value["files_scanned"], 3);
+    }
+
+    #[test]
+    fn text_output_names_every_section() {
+        let scan = scan_of(&[("STRIPE_KEY", "src/a.ts", 3)], &[]);
+        let text = report(&entries(&[("OLD", 4)]), &scan).render();
+        assert!(text.contains("MISSING (1)"));
+        assert!(text.contains("src/a.ts:3"));
+        assert!(text.contains("UNUSED (1)"));
+        assert!(text.contains("DYNAMIC (0)"));
+        assert!(text.contains("Add it to .env.example"));
+    }
+}

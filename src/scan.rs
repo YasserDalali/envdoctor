@@ -1,0 +1,593 @@
+//! Walking the tree and reading JS/TS sources with the oxc parser.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use ignore::WalkBuilder;
+use oxc_allocator::Allocator;
+use oxc_ast::ast::*;
+use oxc_ast_visit::walk::{walk_member_expression, walk_variable_declarator};
+use oxc_ast_visit::Visit;
+use oxc_parser::Parser;
+use oxc_span::{GetSpan, SourceType, Span};
+
+/// Directories that are never scanned, whatever the ignore files say.
+pub const SKIP_DIRS: [&str; 5] = ["node_modules", "dist", "build", ".next", ".git"];
+
+/// File extensions that get parsed.
+pub const SOURCE_EXTS: [&str; 8] = ["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"];
+
+/// One env variable found in code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvHit {
+    pub file: String,
+    pub line: u32,
+    pub name: String,
+}
+
+/// One access that cannot be resolved statically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicHit {
+    pub file: String,
+    pub line: u32,
+    /// The text inside the brackets, or `process.env` for a whole-object use.
+    pub expression: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ScanResult {
+    pub files_scanned: usize,
+    pub env: Vec<EnvHit>,
+    pub dynamic: Vec<DynamicHit>,
+    /// Files that could not be read or fully parsed.
+    pub warnings: Vec<String>,
+}
+
+/// What one file turned up.
+#[derive(Debug, Default, Clone)]
+pub struct FileScan {
+    pub env: Vec<EnvHit>,
+    pub dynamic: Vec<DynamicHit>,
+    pub syntax_errors: usize,
+}
+
+/// Scan every JS/TS file under `root`.
+pub fn scan_tree(root: &Path, ignore: &[String]) -> ScanResult {
+    let mut result = ScanResult::default();
+    let files = source_files(root, ignore, &mut result.warnings);
+
+    for path in files {
+        let file = relative_display(root, &path);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                result.warnings.push(format!("{file}: cannot read ({err})"));
+                continue;
+            }
+        };
+
+        let scan = scan_source(&file, &text);
+        result.files_scanned += 1;
+        if scan.syntax_errors > 0 {
+            result.warnings.push(format!(
+                "{file}: {} syntax error(s), results for this file may be incomplete",
+                scan.syntax_errors
+            ));
+        }
+        result.env.extend(scan.env);
+        result.dynamic.extend(scan.dynamic);
+    }
+
+    result
+}
+
+/// Every source file under `root`, sorted.
+fn source_files(root: &Path, ignore: &[String], warnings: &mut Vec<String>) -> Vec<PathBuf> {
+    let rules = Ignores::new(ignore);
+    let start = root.to_path_buf();
+
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .parents(true)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .require_git(false)
+        .follow_links(false);
+    // Skipping during the walk means we never open those directories at all.
+    builder.filter_entry(move |entry| keep_entry(entry, &start, &rules));
+
+    let mut files = Vec::new();
+    for item in builder.build() {
+        let entry = match item {
+            Ok(entry) => entry,
+            Err(err) => {
+                warnings.push(format!("cannot walk `{}`: {err}", root.display()));
+                continue;
+            }
+        };
+        let is_file = match entry.file_type() {
+            Some(kind) => kind.is_file(),
+            None => false,
+        };
+        if is_file && has_source_ext(entry.path()) {
+            files.push(entry.path().to_path_buf());
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Called by the walker for every file and directory.
+fn keep_entry(entry: &ignore::DirEntry, root: &Path, rules: &Ignores) -> bool {
+    if entry.depth() == 0 {
+        return true;
+    }
+
+    let is_dir = match entry.file_type() {
+        Some(kind) => kind.is_dir(),
+        None => false,
+    };
+    if is_dir {
+        let name = entry.file_name().to_string_lossy();
+        if SKIP_DIRS.contains(&name.as_ref()) {
+            return false;
+        }
+    }
+
+    !rules.is_ignored(&relative_display(root, entry.path()))
+}
+
+fn has_source_ext(path: &Path) -> bool {
+    let ext = match path.extension() {
+        Some(ext) => ext,
+        None => return false,
+    };
+    let ext = ext.to_string_lossy().to_ascii_lowercase();
+    SOURCE_EXTS.contains(&ext.as_str())
+}
+
+/// Patterns from envdoctor.config.json. An entry is a directory name or a path
+/// prefix, e.g. "fixtures" or "src/generated".
+struct Ignores {
+    patterns: Vec<String>,
+}
+
+impl Ignores {
+    fn new(patterns: &[String]) -> Self {
+        let mut cleaned = Vec::new();
+        for pattern in patterns {
+            let mut text = pattern.trim();
+            if let Some(rest) = text.strip_prefix("./") {
+                text = rest;
+            }
+            if let Some(rest) = text.strip_suffix("/**") {
+                text = rest;
+            }
+            text = text.trim_end_matches('/');
+            if !text.is_empty() {
+                cleaned.push(text.to_string());
+            }
+        }
+        Self { patterns: cleaned }
+    }
+
+    fn is_ignored(&self, relative: &str) -> bool {
+        for pattern in &self.patterns {
+            if relative == pattern {
+                return true;
+            }
+            if relative.starts_with(pattern) && relative[pattern.len()..].starts_with('/') {
+                return true;
+            }
+            for part in relative.split('/') {
+                if part == pattern {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Scan one file's text. `file` is only used to label the hits.
+pub fn scan_source(file: &str, source: &str) -> FileScan {
+    let allocator = Allocator::default();
+    let source_type = SourceType::from_path(Path::new(file)).unwrap_or_else(|_| SourceType::tsx());
+    let parsed = Parser::new(&allocator, source, source_type).parse();
+
+    let mut finder = Finder::new(file, source);
+    finder.visit_program(&parsed.program);
+
+    let mut scan = finder.scan;
+    scan.syntax_errors = parsed.diagnostics.len();
+    scan
+}
+
+/// The visitor that pulls env names out of the syntax tree. The lifetime is
+/// forced by the parser: the tree borrows the file text, so we do too.
+struct Finder<'a> {
+    file: &'a str,
+    source: &'a str,
+    line_starts: Vec<u32>,
+    /// Spans of `process.env` objects already explained by an enclosing access.
+    done_spans: BTreeSet<(u32, u32)>,
+    scan: FileScan,
+}
+
+impl<'a> Finder<'a> {
+    fn new(file: &'a str, source: &'a str) -> Self {
+        let mut line_starts = vec![0];
+        for (index, byte) in source.bytes().enumerate() {
+            if byte == b'\n' {
+                line_starts.push(index as u32 + 1);
+            }
+        }
+        Self {
+            file,
+            source,
+            line_starts,
+            done_spans: BTreeSet::new(),
+            scan: FileScan::default(),
+        }
+    }
+
+    fn line_of(&self, offset: u32) -> u32 {
+        match self.line_starts.binary_search(&offset) {
+            Ok(index) => index as u32 + 1,
+            Err(index) => index as u32,
+        }
+    }
+
+    fn text_of(&self, span: Span) -> String {
+        let start = span.start as usize;
+        let end = (span.end as usize).min(self.source.len());
+        match self.source.get(start..end) {
+            Some(text) => text.trim().to_string(),
+            None => String::new(),
+        }
+    }
+
+    fn add_env(&mut self, name: &str, span: Span) {
+        self.scan.env.push(EnvHit {
+            file: self.file.to_string(),
+            line: self.line_of(span.start),
+            name: name.to_string(),
+        });
+    }
+
+    fn add_dynamic(&mut self, span: Span, expression: String, reason: &str) {
+        self.scan.dynamic.push(DynamicHit {
+            file: self.file.to_string(),
+            line: self.line_of(span.start),
+            expression,
+            reason: reason.to_string(),
+        });
+    }
+
+    fn check_static(&mut self, member: &StaticMemberExpression) {
+        // `process.env` on its own, as in Object.keys(process.env).
+        if is_env_object(member) {
+            let key = (member.span.start, member.span.end);
+            if !self.done_spans.contains(&key) {
+                let text = self.text_of(member.span);
+                self.add_dynamic(member.span, text, "the whole env object is used");
+            }
+            return;
+        }
+
+        if !is_env_value(&member.object) {
+            return;
+        }
+        let name = member.property.name.as_str().to_string();
+        self.add_env(&name, member.span);
+        let object_span = member.object.span();
+        self.done_spans.insert((object_span.start, object_span.end));
+    }
+
+    fn check_computed(&mut self, member: &ComputedMemberExpression) {
+        if !is_env_value(&member.object) {
+            return;
+        }
+
+        match &member.expression {
+            Expression::StringLiteral(literal) => match literal.value.as_str() {
+                Some(name) => self.add_env(name, member.span),
+                None => self.add_dynamic(member.span, String::new(), "key has a lone surrogate"),
+            },
+            other => {
+                let text = self.text_of(other.span());
+                self.add_dynamic(member.span, text, "computed key, not a string literal");
+            }
+        }
+
+        let object_span = member.object.span();
+        self.done_spans.insert((object_span.start, object_span.end));
+    }
+
+    fn check_destructuring(&mut self, declarator: &VariableDeclarator) {
+        let pattern = match &declarator.id {
+            BindingPattern::ObjectPattern(pattern) => pattern,
+            _ => return,
+        };
+        let init = match &declarator.init {
+            Some(init) => init,
+            None => return,
+        };
+        if !is_env_value(init) {
+            return;
+        }
+
+        for property in &pattern.properties {
+            let name = match key_name(&property.key) {
+                Some(name) => name,
+                None => continue,
+            };
+            self.add_env(&name, property.span);
+        }
+        if pattern.rest.is_some() {
+            self.add_dynamic(init.span(), "…rest".to_string(), "rest destructuring");
+        }
+
+        let init_span = init.span();
+        self.done_spans.insert((init_span.start, init_span.end));
+    }
+}
+
+impl<'a> Visit<'a> for Finder<'a> {
+    fn visit_member_expression(&mut self, expression: &MemberExpression<'a>) {
+        match expression {
+            MemberExpression::StaticMemberExpression(member) => self.check_static(member),
+            MemberExpression::ComputedMemberExpression(member) => self.check_computed(member),
+            MemberExpression::PrivateFieldExpression(_) => {}
+        }
+        walk_member_expression(self, expression);
+    }
+
+    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        self.check_destructuring(declarator);
+        walk_variable_declarator(self, declarator);
+    }
+}
+
+/// True when this member is the env object itself: `process.env` or `import.meta.env`.
+fn is_env_object(member: &StaticMemberExpression) -> bool {
+    if member.property.name.as_str() != "env" {
+        return false;
+    }
+    match &member.object {
+        Expression::Identifier(identifier) => identifier.name.as_str() == "process",
+        Expression::ImportMeta(_) => true,
+        _ => false,
+    }
+}
+
+/// True when the expression is `process.env` or `import.meta.env`, parentheses allowed.
+fn is_env_value(expression: &Expression) -> bool {
+    let mut current = expression;
+    loop {
+        match current {
+            Expression::ParenthesizedExpression(inner) => current = &inner.expression,
+            Expression::StaticMemberExpression(member) => return is_env_object(member),
+            _ => return false,
+        }
+    }
+}
+
+fn key_name(key: &PropertyKey) -> Option<String> {
+    match key {
+        PropertyKey::StaticIdentifier(identifier) => Some(identifier.name.as_str().to_string()),
+        PropertyKey::StaticStringLiteral(literal) => literal.value.as_str().map(str::to_string),
+        _ => None,
+    }
+}
+
+/// Path relative to the scan root, with forward slashes.
+pub fn relative_display(root: &Path, path: &Path) -> String {
+    let relative = match path.strip_prefix(root) {
+        Ok(relative) => relative,
+        Err(_) => path,
+    };
+    let mut text = String::new();
+    for part in relative.components() {
+        if !text.is_empty() {
+            text.push('/');
+        }
+        text.push_str(&part.as_os_str().to_string_lossy());
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    fn scan(source: &str) -> FileScan {
+        scan_source("src/app.ts", source)
+    }
+
+    fn names(scan: &FileScan) -> Vec<String> {
+        let mut names = Vec::new();
+        for hit in &scan.env {
+            names.push(hit.name.clone());
+        }
+        names.sort();
+        names
+    }
+
+    fn walked(dir: &TempDir, ignore: &[String]) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let files = source_files(&dir.path, ignore, &mut warnings);
+        let mut names = Vec::new();
+        for path in files {
+            names.push(relative_display(&dir.path, &path));
+        }
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn detects_static_member_access() {
+        let out = scan("const key = process.env.STRIPE_SECRET_KEY;\n");
+        assert_eq!(names(&out), vec!["STRIPE_SECRET_KEY"]);
+        assert_eq!(out.env[0].line, 1);
+        assert_eq!(out.env[0].file, "src/app.ts");
+    }
+
+    #[test]
+    fn detects_bracket_string_access() {
+        let out = scan("const key = process.env[\"DATABASE_URL\"];\n");
+        assert_eq!(names(&out), vec!["DATABASE_URL"]);
+        assert!(out.dynamic.is_empty());
+    }
+
+    #[test]
+    fn detects_import_meta_env() {
+        let out = scan("const mode = import.meta.env.VITE_MODE;\n");
+        assert_eq!(names(&out), vec!["VITE_MODE"]);
+        assert!(out.dynamic.is_empty());
+    }
+
+    #[test]
+    fn detects_destructuring_with_alias_and_default() {
+        let out = scan("const { API_URL, PORT = 3000, STRIPE: stripeKey } = process.env;\n");
+        assert_eq!(names(&out), vec!["API_URL", "PORT", "STRIPE"]);
+        assert!(out.dynamic.is_empty(), "destructuring is fully static");
+    }
+
+    #[test]
+    fn detects_destructuring_from_import_meta_env() {
+        let out = scan("const { VITE_A, VITE_B } = import.meta.env;\n");
+        assert_eq!(names(&out), vec!["VITE_A", "VITE_B"]);
+    }
+
+    #[test]
+    fn reports_computed_access_as_dynamic() {
+        let out = scan("const value = process.env[name];\n");
+        assert!(out.env.is_empty());
+        assert_eq!(out.dynamic.len(), 1);
+        assert_eq!(out.dynamic[0].expression, "name");
+        assert_eq!(out.dynamic[0].line, 1);
+    }
+
+    #[test]
+    fn reports_template_computed_access_as_dynamic() {
+        let out = scan("const v = process.env[`PREFIX_${suffix}`];\n");
+        assert!(out.env.is_empty());
+        assert_eq!(out.dynamic.len(), 1);
+    }
+
+    #[test]
+    fn reports_bare_env_object_once() {
+        let out = scan("console.log(process.env);\nconst x = { ...process.env };\n");
+        assert!(out.env.is_empty());
+        assert_eq!(out.dynamic.len(), 2, "{:?}", out.dynamic);
+        assert_eq!(out.dynamic[0].expression, "process.env");
+    }
+
+    #[test]
+    fn does_not_double_report_when_object_is_used_for_a_key() {
+        let out = scan("const a = process.env.FOO;\n");
+        assert_eq!(out.env.len(), 1);
+        assert!(out.dynamic.is_empty());
+    }
+
+    #[test]
+    fn detects_optional_chaining_and_nested_chains() {
+        let out = scan("const a = process.env?.FOO;\nconst b = process.env.BAR.length;\n");
+        assert_eq!(names(&out), vec!["BAR", "FOO"]);
+    }
+
+    #[test]
+    fn tracks_line_numbers_across_multiple_lines() {
+        let src = "// header\n\nfunction f() {\n  return process.env.THIRD;\n}\n";
+        let out = scan(src);
+        assert_eq!(out.env[0].line, 4);
+    }
+
+    #[test]
+    fn parses_tsx_and_jsx_sources() {
+        let out = scan_source(
+            "src/App.tsx",
+            "export const App = () => <div>{import.meta.env.VITE_TITLE}</div>;\n",
+        );
+        assert_eq!(names(&out), vec!["VITE_TITLE"]);
+        assert_eq!(out.syntax_errors, 0);
+    }
+
+    #[test]
+    fn ignores_unrelated_members() {
+        let out = scan("const a = config.env.FOO;\nconst b = process.envx.BAR;\n");
+        assert!(out.env.is_empty(), "{:?}", out.env);
+    }
+
+    #[test]
+    fn walk_skips_the_built_in_directories() {
+        let dir = TempDir::new("walk-skip");
+        dir.write("src/keep.ts", "process.env.A");
+        for skipped in SKIP_DIRS {
+            dir.write(&format!("{skipped}/nested/drop.ts"), "process.env.B");
+        }
+        assert_eq!(walked(&dir, &[]), vec!["src/keep.ts"]);
+    }
+
+    #[test]
+    fn walk_skips_gitignored_paths() {
+        let dir = TempDir::new("walk-gitignore");
+        dir.write(".gitignore", "generated/\n*.gen.ts\n");
+        dir.write("src/keep.ts", "process.env.A");
+        dir.write("generated/skip.ts", "process.env.B");
+        dir.write("src/skip.gen.ts", "process.env.C");
+        assert_eq!(walked(&dir, &[]), vec!["src/keep.ts"]);
+    }
+
+    #[test]
+    fn walk_applies_extra_ignore_patterns() {
+        let dir = TempDir::new("walk-extra");
+        dir.write("src/keep.ts", "process.env.A");
+        dir.write("fixtures/drop.ts", "process.env.B");
+        dir.write("src/generated/drop.ts", "process.env.C");
+        let ignore = vec!["fixtures".to_string(), "src/generated/".to_string()];
+        assert_eq!(walked(&dir, &ignore), vec!["src/keep.ts"]);
+    }
+
+    #[test]
+    fn ignore_patterns_match_directory_names_and_prefixes() {
+        let rules = Ignores::new(&["fixtures".to_string(), "./src/gen/**".to_string()]);
+        assert!(rules.is_ignored("fixtures/a.ts"));
+        assert!(rules.is_ignored("src/gen/deep/a.ts"));
+        assert!(rules.is_ignored("packages/app/fixtures/a.ts"));
+        assert!(!rules.is_ignored("src/keep.ts"));
+        assert!(!rules.is_ignored("src/generic.ts"));
+    }
+
+    #[test]
+    fn walk_only_picks_source_extensions() {
+        let dir = TempDir::new("walk-ext");
+        dir.write("src/a.ts", "process.env.A");
+        dir.write("src/b.mjs", "process.env.B");
+        dir.write("src/c.tsx", "process.env.C");
+        dir.write("src/readme.md", "process.env.NOPE");
+        dir.write("src/data.json", "{}");
+        assert_eq!(walked(&dir, &[]), vec!["src/a.ts", "src/b.mjs", "src/c.tsx"]);
+    }
+
+    #[test]
+    fn scan_tree_aggregates_hits_and_counts_files() {
+        let dir = TempDir::new("tree-agg");
+        dir.write("src/a.ts", "process.env.A;\n");
+        dir.write("src/nested/b.js", "\nprocess.env[\"B\"];\n");
+        let result = scan_tree(&dir.path, &[]);
+        assert_eq!(result.files_scanned, 2);
+        let mut names = Vec::new();
+        for hit in &result.env {
+            names.push(hit.name.clone());
+        }
+        names.sort();
+        assert_eq!(names, vec!["A", "B"]);
+        assert!(result.warnings.is_empty());
+    }
+}
