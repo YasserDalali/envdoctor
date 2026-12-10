@@ -1,12 +1,12 @@
 //! Walking the tree and reading JS/TS sources with the oxc parser.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
-use oxc_ast_visit::walk::{walk_member_expression, walk_variable_declarator};
+use oxc_ast_visit::walk::{walk_member_expression, walk_variable_declaration, walk_variable_declarator};
 use oxc_ast_visit::Visit;
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
@@ -192,13 +192,50 @@ impl Ignores {
     }
 }
 
+/// Names resolved in a first pass over the file, so a later read can follow
+/// them wherever they are declared.
+#[derive(Debug, Default)]
+struct Bindings {
+    /// `const key = "NAME"`: a string constant that may be used as a computed key.
+    strings: BTreeMap<String, String>,
+}
+
+impl Bindings {
+    fn collect<'a>(program: &Program<'a>) -> Self {
+        let mut bindings = Self::default();
+        bindings.visit_program(program);
+        bindings
+    }
+}
+
+impl<'a> Visit<'a> for Bindings {
+    fn visit_variable_declaration(&mut self, declaration: &VariableDeclaration<'a>) {
+        if declaration.kind == VariableDeclarationKind::Const {
+            for declarator in &declaration.declarations {
+                let (BindingPattern::BindingIdentifier(identifier), Some(init)) =
+                    (&declarator.id, &declarator.init)
+                else {
+                    continue;
+                };
+                if let Expression::StringLiteral(literal) = init.get_inner_expression() {
+                    if let Some(text) = literal.value.as_str() {
+                        self.strings
+                            .insert(identifier.name.as_str().to_string(), text.to_string());
+                    }
+                }
+            }
+        }
+        walk_variable_declaration(self, declaration);
+    }
+}
+
 /// Scan one file's text. `file` is only used to label the hits.
 pub fn scan_source(file: &str, source: &str) -> FileScan {
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(Path::new(file)).unwrap_or_else(|_| SourceType::tsx());
     let parsed = Parser::new(&allocator, source, source_type).parse();
 
-    let mut finder = Finder::new(file, source);
+    let mut finder = Finder::new(file, source, Bindings::collect(&parsed.program));
     finder.visit_program(&parsed.program);
 
     let mut scan = finder.scan;
@@ -212,13 +249,15 @@ struct Finder<'a> {
     file: &'a str,
     source: &'a str,
     line_starts: Vec<u32>,
+    /// Names collected before the walk, so a read can be resolved to a name.
+    bindings: Bindings,
     /// Spans of `process.env` objects already explained by an enclosing access.
     done_spans: BTreeSet<(u32, u32)>,
     scan: FileScan,
 }
 
 impl<'a> Finder<'a> {
-    fn new(file: &'a str, source: &'a str) -> Self {
+    fn new(file: &'a str, source: &'a str, bindings: Bindings) -> Self {
         let mut line_starts = vec![0];
         for (index, byte) in source.bytes().enumerate() {
             if byte == b'\n' {
@@ -229,6 +268,7 @@ impl<'a> Finder<'a> {
             file,
             source,
             line_starts,
+            bindings,
             done_spans: BTreeSet::new(),
             scan: FileScan::default(),
         }
@@ -292,11 +332,24 @@ impl<'a> Finder<'a> {
             return;
         }
 
-        match &member.expression {
+        match member.expression.get_inner_expression() {
             Expression::StringLiteral(literal) => match literal.value.as_str() {
                 Some(name) => self.add_env(name, member.span),
                 None => self.add_dynamic(member.span, String::new(), "key has a lone surrogate"),
             },
+            // `process.env[key]` where `const key = "NAME"` in the same file.
+            Expression::Identifier(identifier) => {
+                match self.bindings.strings.get(identifier.name.as_str()) {
+                    Some(name) => {
+                        let name = name.clone();
+                        self.add_env(&name, member.span);
+                    }
+                    None => {
+                        let text = self.text_of(member.expression.span());
+                        self.add_dynamic(member.span, text, "computed key, not a string literal");
+                    }
+                }
+            }
             other => {
                 let text = self.text_of(other.span());
                 self.add_dynamic(member.span, text, "computed key, not a string literal");
@@ -471,6 +524,31 @@ mod tests {
         assert_eq!(out.dynamic.len(), 1);
         assert_eq!(out.dynamic[0].expression, "name");
         assert_eq!(out.dynamic[0].line, 1);
+    }
+
+    #[test]
+    fn resolves_a_computed_key_from_a_string_constant() {
+        let out = scan(
+            "const key = \"STRIPE_SECRET_KEY\";\nconst value = process.env[key];\n",
+        );
+        assert_eq!(names(&out), vec!["STRIPE_SECRET_KEY"]);
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+        assert_eq!(out.env[0].line, 2);
+    }
+
+    #[test]
+    fn resolves_a_computed_key_through_a_type_assertion() {
+        let out = scan("const key = \"DATABASE_URL\" as const;\nprocess.env[key];\n");
+        assert_eq!(names(&out), vec!["DATABASE_URL"]);
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+    }
+
+    #[test]
+    fn keeps_a_computed_key_dynamic_when_the_constant_is_unknown() {
+        let out = scan("const key = pickKey();\nprocess.env[key];\n");
+        assert!(out.env.is_empty());
+        assert_eq!(out.dynamic.len(), 1);
+        assert_eq!(out.dynamic[0].expression, "key");
     }
 
     #[test]
