@@ -213,6 +213,8 @@ struct Bindings {
     strings: BTreeMap<String, String>,
     /// `const env = process.env`: a local name for the env object itself.
     env_aliases: BTreeSet<String>,
+    /// `import proc from "node:process"`: a local name for the process object.
+    process_aliases: BTreeSet<String>,
 }
 
 impl Bindings {
@@ -231,7 +233,17 @@ impl Bindings {
         match &member.object {
             Expression::Identifier(identifier) => {
                 identifier.name.as_str() == "process"
+                    || self.process_aliases.contains(identifier.name.as_str())
                     || self.env_aliases.contains(identifier.name.as_str())
+            }
+            // `globalThis.process.env.KEY`
+            Expression::StaticMemberExpression(inner) => {
+                inner.property.name.as_str() == "process"
+                    && matches!(
+                        &inner.object,
+                        Expression::Identifier(identifier)
+                            if identifier.name.as_str() == "globalThis"
+                    )
             }
             Expression::ImportMeta(_) => true,
             _ => false,
@@ -272,6 +284,47 @@ impl<'a> Visit<'a> for Bindings {
             }
         }
         walk_variable_declaration(self, declaration);
+    }
+
+    /// `import { env } from "node:process"` and `import proc from "node:process"`
+    /// are two more ways to reach the same objects.
+    fn visit_import_declaration(&mut self, declaration: &ImportDeclaration<'a>) {
+        let Some(source) = declaration.source.value.as_str() else {
+            return;
+        };
+        if source != "node:process" && source != "process" {
+            return;
+        }
+        let Some(specifiers) = &declaration.specifiers else {
+            return;
+        };
+        for specifier in specifiers {
+            match specifier {
+                ImportDeclarationSpecifier::ImportSpecifier(specifier) => {
+                    if export_name(&specifier.imported) == "env" {
+                        self.env_aliases
+                            .insert(specifier.local.name.as_str().to_string());
+                    }
+                }
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(specifier) => {
+                    self.process_aliases
+                        .insert(specifier.local.name.as_str().to_string());
+                }
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(specifier) => {
+                    self.process_aliases
+                        .insert(specifier.local.name.as_str().to_string());
+                }
+            }
+        }
+    }
+}
+
+/// The text an import names, for `import { env }` and `import { "env" }`.
+fn export_name<'a>(name: &'a ModuleExportName<'a>) -> &'a str {
+    match name {
+        ModuleExportName::IdentifierName(identifier) => identifier.name.as_str(),
+        ModuleExportName::IdentifierReference(identifier) => identifier.name.as_str(),
+        ModuleExportName::StringLiteral(literal) => literal.value.as_str().unwrap_or(""),
     }
 }
 
@@ -602,6 +655,36 @@ mod tests {
         let out = scan("const mode = import.meta.env.VITE_MODE;\n");
         assert_eq!(names(&out), vec!["VITE_MODE"]);
         assert!(out.dynamic.is_empty());
+    }
+
+    #[test]
+    fn detects_global_this_process_env() {
+        let out = scan("const key = globalThis.process.env.STRIPE_SECRET_KEY;\n");
+        assert_eq!(names(&out), vec!["STRIPE_SECRET_KEY"]);
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+    }
+
+    #[test]
+    fn detects_a_renamed_process_import() {
+        let out = scan("import proc from \"node:process\";\nconst key = proc.env.DATABASE_URL;\n");
+        assert_eq!(names(&out), vec!["DATABASE_URL"]);
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+    }
+
+    #[test]
+    fn detects_an_env_import_from_node_process() {
+        let out = scan("import { env } from \"node:process\";\nconst key = env.STRIPE_SECRET_KEY;\n");
+        assert_eq!(names(&out), vec!["STRIPE_SECRET_KEY"]);
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
+    }
+
+    #[test]
+    fn detects_a_renamed_env_import() {
+        let out = scan(
+            "import { env as processEnv } from \"node:process\";\nconst key = processEnv.REDIS_URL;\n",
+        );
+        assert_eq!(names(&out), vec!["REDIS_URL"]);
+        assert!(out.dynamic.is_empty(), "{:?}", out.dynamic);
     }
 
     #[test]
