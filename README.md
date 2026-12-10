@@ -10,7 +10,11 @@ mentions, and variables listed there that nothing reads.
 
 ## demo
 
-<img src="docs/readme/demo.gif" width="100%" alt="envdoctor scans a TypeScript project and reports one missing variable, one unused variable, and one dynamic access.">
+<table>
+  <tr>
+    <td><img src="docs/readme/demo.gif" width="100%" alt="envdoctor scans a TypeScript project and reports one missing variable, one unused variable, and one dynamic access."></td>
+  </tr>
+</table>
 
 [Demo project](docs/readme/demo)
 

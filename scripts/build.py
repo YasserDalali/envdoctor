@@ -94,7 +94,11 @@ def main():
 
 ## demo
 
-<img src="{demo['gif']}" width="100%" alt="{demo_alt}">
+<table>
+  <tr>
+    <td><img src="{demo['gif']}" width="100%" alt="{demo_alt}"></td>
+  </tr>
+</table>
 
 [Demo project]({demo['fixture']})
 
