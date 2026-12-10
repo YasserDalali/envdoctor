@@ -1,119 +1,516 @@
 #!/usr/bin/env python3
-"""Build README.md and its theme banners. Needs Python, fonttools and Chrome."""
+"""Build the envdoctor README sheets: light/dark SVG in docs/readme, plus README.md.
+
+Every sheet is a 1000-unit-wide SVG. Fonts are subset to the glyphs a sheet uses
+and embedded as WOFF, so the SVG renders the same anywhere. Run from the repo
+root:  python3 scripts/build.py   (add --no-png to skip the PNG render)
+"""
 import base64
+import collections
 import html
 import io
 import json
-from pathlib import Path
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
+from pathlib import Path
 
-from fontTools import subset
-from fontTools.ttLib import TTFont
+try:
+    from fontTools import subset as ft_subset
+    from fontTools.ttLib import TTFont
+except ImportError:  # widths fall back to estimates, no embedded fonts
+    TTFont = None
 
-ROOT = Path(__file__).resolve().parents[1]
-W, H, PAD = 1000, 188, 32
+ROOT = Path(__file__).resolve().parent.parent
+W, PAD = 1000, 32
+
 THEMES = {
-    "light": ("#ffffff", "#111827", "#4b5563", "#6b7280"),
-    "dark": ("#0d1117", "#e6edf3", "#9ca3af", "#8b949e"),
+    "light": dict(bg="#ffffff", ink="#111827", soft="#4b5563", faint="#6b7280", rule="#d1d5db", accent="#dc2626"),
+    "dark": dict(bg="#0d1117", ink="#e6edf3", soft="#9ca3af", faint="#8b949e", rule="#30363d", accent="#f87171"),
 }
+# (class, weight) -> (family name, file in fonts/). m = mono labels, s = body, d = display.
+FONTS = {
+    ("m", "400"): ("YD Mono", "GeistMono-Regular.ttf"),
+    ("m", "700"): ("YD Mono", "GeistMono-Bold.ttf"),
+    ("s", "400"): ("YD Sans", "InstrumentSans-Regular.ttf"),
+    ("d", "700"): ("YD Display", "BricolageGrotesque-Bold.ttf"),
+}
+LOADED = {}
+USED = collections.defaultdict(set)
+MONO = 'ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace'
+SANS = '-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif'
 
 
-def face(family, filename, text):
-    font = TTFont(ROOT / "fonts" / filename)
-    sub = subset.Subsetter()
-    sub.populate(text=text)
-    sub.subset(font)
-    font.flavor = "woff"
-    encoded = io.BytesIO()
-    font.save(encoded)
-    b64 = base64.b64encode(encoded.getvalue()).decode("ascii")
-    return f'@font-face{{font-family:"{family}";src:url(data:font/woff;base64,{b64}) format("woff")}}'
+def esc(s):
+    return html.escape(str(s), quote=True)
 
 
-def banner(header, theme, fonts, alt):
-    bg, ink, soft, faint = theme
-    title, subtitle, kicker, fact = (html.escape(header[key]) for key in ("title", "subtitle", "kicker", "fact"))
-    return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-label="{alt}">
-<style>
-{fonts}
-.mono {{font-family:"YD Mono",monospace;fill:{faint};font-size:12px;letter-spacing:2.5px}}
-.sans {{font-family:"YD Sans",sans-serif}}
-</style>
-<rect width="{W}" height="{H}" fill="{bg}"/>
-<text class="mono" x="{PAD}" y="34">{kicker}</text>
-<text class="mono" x="{W - PAD}" y="34" text-anchor="end">{fact}</text>
-<text class="sans" x="{PAD}" y="110" font-size="60" fill="{ink}">{title}</text>
-<text class="sans" x="{PAD}" y="153" font-size="26" fill="{soft}">{subtitle}</text>
-</svg>
-'''
+def load_fonts():
+    if TTFont is None:
+        return
+    for key, (_, fname) in FONTS.items():
+        path = ROOT / "fonts" / fname
+        if path.exists():
+            f = TTFont(str(path))
+            LOADED[key] = (path, f.getBestCmap(), f["hmtx"], f["head"].unitsPerEm)
 
 
-def rasterize(chrome, svg, dest):
-    with tempfile.TemporaryDirectory() as temp:
-        temp = Path(temp)
-        page = temp / "banner.html"
-        page.write_text('<!doctype html><meta charset="utf-8"><style>body{margin:0}</style>' + svg, encoding="utf-8")
-        subprocess.run([
-            chrome, "--headless", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
-            f"--user-data-dir={temp / 'profile'}", "--virtual-time-budget=800",
-            "--force-device-scale-factor=2", f"--window-size={W},{H}",
-            f"--screenshot={dest}", page.as_uri(),
-        ], check=True, capture_output=True)
+def font_key(mono, bold):
+    if mono:
+        return ("m", "700" if bold else "400")
+    return ("d", "700") if bold else ("s", "400")
+
+
+def tw(s, size, mono=True, bold=False, ls=0):
+    """Text width in px including letter spacing. Real glyph advances when the font is loaded."""
+    key = font_key(mono, bold)
+    if key in LOADED:
+        _, cmap, hmtx, upm = LOADED[key]
+        w = sum((hmtx[cmap[ord(c)]][0] / upm if ord(c) in cmap else 0.6) for c in s) * size
+    else:
+        w = len(s) * size * (0.6 if mono else 0.52)
+    return w + ls * len(s)
+
+
+def fit(s, size, maxw, mono=True, bold=False, ls=0):
+    """Shorten with an ellipsis so a label never runs past its room."""
+    if tw(s, size, mono, bold, ls) <= maxw:
+        return s
+    out = str(s)
+    while out and tw(out + "…", size, mono, bold, ls) > maxw:
+        out = out[:-1]
+    return out.rstrip() + "…"
+
+
+def wrap(s, size, maxw, mono=False, bold=False):
+    lines, cur = [], ""
+    for word in str(s).split():
+        test = (cur + " " + word).strip()
+        if tw(test, size, mono, bold) <= maxw or not cur:
+            cur = test
+        else:
+            lines.append(cur)
+            cur = word
+    return lines + ([cur] if cur else [])
+
+
+def rich(s):
+    """Split prose on backticks: every odd part is a fact and renders in mono."""
+    return [(part, i % 2 == 1) for i, part in enumerate(str(s).split("`")) if part]
+
+
+def rich_wrap(s, size, maxw):
+    """Wrap a sentence that mixes prose and inline code, keeping each run's font."""
+    toks = []
+    for text, mono in rich(s):
+        for word in text.split():
+            toks.append((word, mono))
+    space = tw(" ", size, mono=False)
+    lines, cur, width = [], [], 0.0
+    for word, mono in toks:
+        w = tw(word, size, mono=mono)
+        add = w if not cur else space + w
+        if cur and width + add > maxw:
+            lines.append(cur)
+            cur, width = [(word, mono)], w
+        else:
+            cur.append((word, mono))
+            width += add
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def rich_draw(o, x, y, line, size, cls="soft"):
+    space = tw(" ", size, mono=False)
+    for word, mono in line:
+        if mono:
+            o.append(T(x, y, word, size - 0.5, "ink"))
+            x += tw(word, size - 0.5) + space
+        else:
+            o.append(T(x, y, word, size, cls, font="s"))
+            x += tw(word, size, mono=False) + space
+    return x
+
+
+def font_faces():
+    rules = []
+    for key, chars in USED.items():
+        if key not in LOADED or not chars:
+            continue
+        opts = ft_subset.Options()
+        opts.flavor = "woff"
+        opts.layout_features = ["kern", "liga"]
+        opts.name_IDs = []
+        opts.notdef_outline = True
+        sub = ft_subset.Subsetter(options=opts)
+        sub.populate(text="".join(sorted(chars)))
+        f = TTFont(str(LOADED[key][0]))
+        sub.subset(f)
+        buf = io.BytesIO()
+        f.flavor = "woff"
+        f.save(buf)
+        rules.append(
+            f'@font-face{{font-family:"{FONTS[key][0]}";font-weight:{key[1]};'
+            f'src:url(data:font/woff;base64,{base64.b64encode(buf.getvalue()).decode()}) format("woff")}}'
+        )
+    return "".join(rules)
+
+
+def T(x, y, s, size=13, cls="ink", font="m", weight=None, anchor=None, ls=None):
+    bold = weight in ("600", "700")
+    if font == "s" and bold:
+        font = "d"
+    USED[(font, "700" if bold else "400")].update(str(s))
+    a = f'x="{x:.1f}" y="{y:.1f}" font-size="{size}" class="{font} {cls}"'
+    if weight:
+        a += f' font-weight="{weight}"'
+    if anchor:
+        a += f' text-anchor="{anchor}"'
+    if ls:
+        a += f' letter-spacing="{ls}"'
+    return f"<text {a}>{esc(s)}</text>"
+
+
+def css(t):
+    return f"""<style>/*FONTS*/
+.m{{font-family:"YD Mono",{MONO}}} .s{{font-family:"YD Sans",{SANS}}} .d{{font-family:"YD Display",{SANS}}}
+.ink{{fill:{t['ink']}}} .soft{{fill:{t['soft']}}} .faint{{fill:{t['faint']}}} .acc{{fill:{t['accent']}}}
+</style>"""
+
+
+def svg_open(t, h, label, w=W):
+    return [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
+        f'fill="none" role="img" aria-label="{esc(label)}">',
+        css(t),
+        f'<rect width="{w}" height="{h}" fill="{t["bg"]}"/>',
+    ]
+
+
+def rule(t, x1, y, x2):
+    return f'<line x1="{x1:.1f}" y1="{y:.1f}" x2="{x2:.1f}" y2="{y:.1f}" stroke="{t["rule"]}"/>'
+
+
+# ---------------------------------------------------------------- sheets
+def section(t, num, title, path):
+    """Section title: big number, spaced caps, a rule, and a path on the right."""
+    h = 84
+    o = svg_open(t, h, f"{num:02d} {title}")
+    n = f"{num:02d}"
+    o.append(T(PAD, 60, n, 44, "ink", font="s", weight="700"))
+    x = PAD + tw(n, 44, mono=False, bold=True) + 20
+    o.append(T(x, 52, title.upper(), 13, "ink", ls=4))
+    x2 = x + tw(title.upper(), 13, ls=4) + 24
+    o.append(rule(t, x2, 47, W - PAD - tw(path, 11, ls=1.5) - 24))
+    o.append(T(W - PAD, 52, path, 11, "faint", anchor="end", ls=1.5))
+    o.append("</svg>")
+    return "\n".join(o)
+
+
+def header(t, D):
+    H = D["header"]
+    tsize = next((s for s in (52, 48, 44, 40, 36) if tw(H["title"], s, mono=False, bold=True) <= W - 2 * PAD), 36)
+    tlines = wrap(H["title"], tsize, W - 2 * PAD, bold=True)
+    lede = wrap(H["lede"], 17, W - 2 * PAD)
+    # Walk the layout once to know the height, then draw into an SVG of that height.
+    h = 108 + len(tlines) * (tsize + 6) + 34 + len(lede) * 26 + 26 + 26 + len(H["rows"]) * 24 + 14
+    o = svg_open(t, h, f"{H['kicker']}: {H['title']}")
+    o.append(T(PAD, 34, H["kicker"].upper(), 11, "faint", ls=2.5))
+    o.append(T(W - PAD, 34, H["right"].upper(), 11, "faint", anchor="end", ls=2.5))
+    o.append(rule(t, PAD, 48, W - PAD))
+    y = 108
+    for line in tlines:
+        o.append(T(PAD - 2, y, line, tsize, "ink", font="s", weight="700"))
+        y += tsize + 6
+    y += 34
+    for line in lede:
+        o.append(T(PAD, y, line, 17, "soft", font="s"))
+        y += 26
+    y += 26
+    o.append(rule(t, PAD, y, W - PAD))
+    y += 26
+    for label, val in H["rows"]:
+        o.append(T(PAD, y, label.upper(), 10.5, "faint", ls=2))
+        o.append(T(PAD + 132, y, fit(val, 12.5, W - 2 * PAD - 132), 12.5, "ink"))
+        y += 24
+    o.append("</svg>")
+    return "\n".join(o)
+
+
+def lists(t, D):
+    """The lead sentence, then the three lists as columns: name, what it means, one entry."""
+    L = D["lists"]
+    cols = L["items"]
+    gap = 28
+    cw = (W - 2 * PAD - gap * (len(cols) - 1)) / len(cols)
+    lead = rich_wrap(L["lead"], 14, W - 2 * PAD)
+    bodies = [wrap(c["body"], 13.5, cw - 8) for c in cols]
+    taglines = [wrap(c["tag"], 15.5, cw - 8, bold=True) for c in cols]
+    h = 34 + len(lead) * 21 + 34 + max(len(b) for b in taglines) * 21 + 12 + max(len(b) for b in bodies) * 20 + 40 + 14
+    o = svg_open(t, h, "The three lists: " + "; ".join(f"{c['name']}: {c['tag']}" for c in cols))
+    y = 24
+    for line in lead:
+        rich_draw(o, PAD, y, line, 14)
+        y += 21
+    y += 34
+    top = y - 10
+    for ci, c in enumerate(cols):
+        x = PAD + ci * (cw + gap)
+        o.append(T(x, y, c["name"], 12.5, "ink", weight="700", ls=1.5))
+        o.append(rule(t, x, y + 12, x + cw - 10))
+        yy = y + 40
+        for line in taglines[ci]:
+            o.append(T(x, yy, line, 15.5, "ink", font="s", weight="700"))
+            yy += 21
+        yy += 12
+        for line in bodies[ci]:
+            o.append(T(x, yy, line, 13.5, "soft", font="s"))
+            yy += 20
+        o.append(T(x, h - 18, fit(c["example"], 10.5, cw - 10), 10.5, "faint"))
+    bottom = h - 46
+    for ci in range(1, len(cols)):
+        x = PAD + ci * (cw + gap) - gap / 2
+        o.append(f'<line x1="{x:.1f}" y1="{top}" x2="{x:.1f}" y2="{bottom:.1f}" stroke="{t["rule"]}"/>')
+    o.append("</svg>")
+    return "\n".join(o)
+
+
+def options(t, D):
+    """Flags, env file order and exit codes, one column each."""
+    O = D["options"]
+    cols = O["columns"]
+    gap = 28
+    cw = (W - 2 * PAD - gap * (len(cols) - 1)) / len(cols)
+    row = 34
+    note = wrap(O["note"], 10.5, W - 2 * PAD, mono=True)
+    tallest = max(len(c["items"]) for c in cols)
+    h = 56 + tallest * row + 18 + len(note) * 15 + 14
+    o = svg_open(t, h, "Options: " + "; ".join(f"{c['name']}: {', '.join(i[0] for i in c['items'])}" for c in cols))
+    for ci, col in enumerate(cols):
+        x = PAD + ci * (cw + gap)
+        o.append(T(x, 20, col["name"].upper(), 10.5, "faint", ls=1.5))
+        o.append(rule(t, x, 30, x + cw - 8))
+        y = 56
+        for item in col["items"]:
+            name, desc = item[0], item[1] if len(item) > 1 else ""
+            o.append(T(x, y, fit(name, 12.5, cw - 12), 12.5, "ink"))
+            if desc:
+                o.append(T(x, y + 14, fit(desc, 11.5, cw - 12, mono=False), 11.5, "soft", font="s"))
+            y += row
+    for j, line in enumerate(note):
+        o.append(T(PAD, h - 14 - (len(note) - 1 - j) * 15, line, 10.5, "faint"))
+    o.append("</svg>")
+    return "\n".join(o)
+
+
+def reads(t, D):
+    """Label on the left, what it covers on the right. Prose wraps, forms stay mono."""
+    R = D["reads"]
+    rows = []
+    for label, kind, value in R["items"]:
+        if kind == "forms":
+            rows.append((label, [("mono", v) for v in value]))
+        else:
+            rows.append((label, [("soft", line) for line in wrap(value, 13.5, W - 2 * PAD - 232, mono=False)]))
+    heights = [max(24, 20 * len(lines) + 10) for _, lines in rows]
+    h = 30 + sum(heights) + 12
+    o = svg_open(t, h, "How it reads: " + "; ".join(r[0] for r in rows))
+    o.append(T(PAD, 22, R["title"].upper(), 10.5, "faint", ls=2))
+    y = 56
+    for (label, lines), height in zip(rows, heights):
+        o.append(T(PAD, y, label.upper(), 10, "faint", ls=2))
+        yy = y
+        for cls, line in lines:
+            if cls == "mono":
+                o.append(T(PAD + 232, yy, line, 12.5, "ink"))
+                yy += 20
+            else:
+                o.append(T(PAD + 232, yy, line, 13.5, "soft", font="s"))
+                yy += 20
+        y += height
+    o.append("</svg>")
+    return "\n".join(o)
+
+
+def numbers(t, D):
+    """Measured times as bars against the slowest, then the facts that trace each number."""
+    N = D["numbers"]
+    row = 46
+    top = 60
+    facts = wrap(N["facts"], 11, W - 2 * PAD, mono=True)
+    h = top + len(N["rows"]) * row + 18 + len(facts) * 16 + 12
+    slowest = max(ms for _, _, ms in N["rows"])
+    o = svg_open(t, h, "Measured times: " + "; ".join(f"{w}: {v}" for w, v, _ in N["rows"]))
+    o.append(T(PAD, 24, N["title"].upper(), 10.5, "faint", ls=2))
+    y = top
+    for what, value, ms in N["rows"]:
+        o.append(T(PAD, y, what, 13, "soft", font="s"))
+        o.append(T(PAD + 470, y, value, 12.5, "ink", anchor="end"))
+        o.append(f'<line x1="{PAD + 486}" y1="{y - 4}" x2="{PAD + 486 + 300}" y2="{y - 4}" stroke="{t["rule"]}"/>')
+        bar = max(4, 300 * ms / slowest)
+        colour = t["accent"] if ms == slowest else t["soft"]
+        o.append(f'<line x1="{PAD + 486}" y1="{y - 4}" x2="{PAD + 486 + bar:.1f}" y2="{y - 4}" stroke="{colour}" stroke-width="3" stroke-linecap="round"/>')
+        y += row
+    o.append(rule(t, PAD, h - 14 - len(facts) * 16 - 8, W - PAD))
+    for j, line in enumerate(facts):
+        o.append(T(PAD, h - 14 - (len(facts) - 1 - j) * 16, line, 11, "faint"))
+    o.append("</svg>")
+    return "\n".join(o)
+
+
+def footer(t, D):
+    F = D["footer"]
+    h = 64
+    o = svg_open(t, h, "Status: " + F["status"])
+    o.append(rule(t, PAD, 12, W - PAD))
+    o.append(f'<circle cx="{PAD + 4}" cy="38" r="4" fill="{t["accent"]}"/>')
+    o.append(T(PAD + 18, 42, "STATUS · " + F["status"].upper(), 11, "ink", ls=2.5))
+    o.append(T(W - PAD, 42, fit(F["note"], 11, 620), 11, "faint", anchor="end"))
+    o.append("</svg>")
+    return "\n".join(o)
+
+
+def commands_md(C):
+    """Commands as real fenced blocks, one block per group, so they can be copied."""
+    out = []
+    for g in C["groups"]:
+        if g.get("lead"):
+            out.extend([g["lead"], ""])
+        out.append("```" + g.get("lang", "bash"))
+        for i, (cmd, note) in enumerate(g["items"]):
+            if i:
+                out.append("")
+            if note:
+                out.append(f"# {note}")
+            out.append(cmd)
+        out.append("```")
+        out.append("")
+    return out
+
+
+# ---------------------------------------------------------------- README
+def pic(name, alt, ext="png"):
+    return (
+        f'<picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/dark/{name}.{ext}"/>'
+        f'<img src="docs/readme/light/{name}.{ext}" width="100%" alt="{esc(alt)}"/></picture>'
+    )
+
+
+def demo_md(D):
+    demo = D["demo"]
+    sample = "\n".join(D["sample"])
+    return [
+        "## demo",
+        "",
+        "<table>",
+        "  <tr>",
+        f'    <td><img src="{demo["gif"]}" width="100%" alt="{esc(demo["alt"])}"></td>',
+        "  </tr>",
+        "</table>",
+        "",
+        f'[Demo project]({demo["fixture"]})',
+        "",
+        "<details>",
+        "<summary>Sample output</summary>",
+        "",
+        sample,
+        "",
+        "</details>",
+        "",
+    ]
+
+
+def readme(D, sheets):
+    out = ['<div align="center">', "", pic("header", D["header"]["title"]), "", "</div>", ""]
+    out.extend(demo_md(D))
+    for num, (key, title) in enumerate(sheets, 1):
+        out.append(pic(f"s{num:02d}", f"{num:02d} {title}"))
+        if key == "commands":
+            # the band header stays an image, the commands ship as copyable code
+            out.extend(commands_md(D["commands"]))
+        else:
+            out.append(pic(key, D["alts"][key]))
+            out.append("")
+    out.append(pic("footer", "Status: " + D["footer"]["status"]))
+    out.append("")
+    out.append("<!-- generated by scripts/build.py from readme.json. Edit the JSON, then run: python3 scripts/build.py -->")
+    out.append("")
+    return "\n".join(out)
+
+
+def render_pngs(names):
+    """GitHub serves PNG reliably, so each sheet ships as PNG as well as SVG."""
+    chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+    if not chrome:
+        print("no chrome, PNGs skipped")
+        return
+    for theme in THEMES:
+        for name in names:
+            src = ROOT / "docs" / "readme" / theme / f"{name}.svg"
+            svg = src.read_text()
+            w, h = map(int, re.search(r'viewBox="0 0 (\d+) (\d+)"', svg).groups())
+            tmp = Path(tempfile.mkdtemp())
+            page = tmp / "p.html"
+            page.write_text(
+                '<!doctype html><meta charset="utf-8">'
+                '<style>html,body{margin:0;padding:0;background:transparent}</style>'
+                f"<body>{svg}</body>"
+            )
+            png = tmp / "p.png"
+            subprocess.run(
+                [chrome, "--headless", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
+                 f"--user-data-dir={tmp}/prof", "--virtual-time-budget=600",
+                 "--force-device-scale-factor=2", f"--window-size={w},{h}",
+                 f"--screenshot={png}", page.as_uri()],
+                check=True, capture_output=True,
+            )
+            shutil.copy(png, src.with_suffix(".png"))
+            shutil.rmtree(tmp, ignore_errors=True)
+    print("rendered PNGs")
 
 
 def main():
-    data = json.loads((ROOT / "readme.json").read_text(encoding="utf-8"))
-    header, demo = data["header"], data["demo"]
-    fonts = "\n".join((
-        face("YD Mono", "GeistMono-Regular.ttf", header["kicker"] + header["fact"]),
-        face("YD Sans", "InstrumentSans-Regular.ttf", header["title"] + header["subtitle"]),
-    ))
-    alt = html.escape(f'{header["title"]}: {header["subtitle"]}')
-    chrome = next((path for name in ("google-chrome-stable", "google-chrome", "chromium") if (path := shutil.which(name))), None)
-    if not chrome:
-        raise SystemExit("Chrome or Chromium is required to build banner PNGs.")
-    for name, theme in THEMES.items():
-        directory = ROOT / "docs" / "readme" / name
-        directory.mkdir(parents=True, exist_ok=True)
-        svg = banner(header, theme, fonts, alt)
-        (directory / "header.svg").write_text(svg, encoding="utf-8")
-        rasterize(chrome, svg, directory / "header.png")
-    demo_alt = html.escape(demo["alt"])
-    sample = "\n".join(data["sample"])
-    body = "\n".join(data["body"])
-    readme = f'''<div align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/dark/header.png">
-  <img src="docs/readme/light/header.png" width="100%" alt="{alt}">
-</picture>
-</div>
+    D = json.loads((ROOT / "readme.json").read_text())
+    load_fonts()
+    sheets = [
+        ("lists", "what it makes"),
+        ("options", "the options"),
+        ("reads", "how it reads"),
+        ("commands", "commands"),
+        ("numbers", "the numbers"),
+    ]
+    paths = {
+        "lists": "src/report.rs",
+        "options": "src/main.rs",
+        "reads": "src/scan.rs",
+        "commands": "Cargo.toml",
+        "numbers": "src/lib.rs",
+    }
+    builders = {"lists": lists, "options": options, "reads": reads, "numbers": numbers}
 
-{data["intro"]}
+    for theme, t in THEMES.items():
+        out = ROOT / "docs" / "readme" / theme
+        out.mkdir(parents=True, exist_ok=True)
+        jobs = {"header": lambda: header(t, D), "footer": lambda: footer(t, D)}
+        for num, (key, title) in enumerate(sheets, 1):
+            jobs[f"s{num:02d}"] = lambda num=num, title=title, key=key: section(t, num, title, paths[key])
+            if key in builders:  # commands has no sheet body: it is markdown
+                jobs[key] = lambda key=key: builders[key](t, D)
+        for name, job in jobs.items():
+            USED.clear()  # each SVG embeds only the glyphs it uses
+            body = job().replace("/*FONTS*/", font_faces(), 1)
+            (out / f"{name}.svg").write_text(body + "\n")
+        for old in list(out.glob("*.svg")) + list(out.glob("*.png")):
+            if old.stem not in jobs:
+                old.unlink()
 
-## demo
-
-<table>
-  <tr>
-    <td><img src="{demo['gif']}" width="100%" alt="{demo_alt}"></td>
-  </tr>
-</table>
-
-[Demo project]({demo['fixture']})
-
-<details>
-<summary>Sample output</summary>
-
-{sample}
-
-</details>
-
-{body}
-
-<!-- generated by scripts/build.py from readme.json. Edit the JSON, then run: python3 scripts/build.py -->
-'''
-    (ROOT / "README.md").write_text(readme, encoding="utf-8")
+    (ROOT / "README.md").write_text(readme(D, sheets))
+    print("built", len(sheets) * 2 + 2, "SVGs and README.md")
+    if "--no-png" not in sys.argv:
+        render_pngs(["header", "footer"] + [s[0] for s in sheets if s[0] in builders] + [f"s{i:02d}" for i in range(1, len(sheets) + 1)])
 
 
 if __name__ == "__main__":
