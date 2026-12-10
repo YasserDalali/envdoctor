@@ -2,8 +2,27 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+use envdoctor::config::EmptySeverity;
 use envdoctor::{analyze, Options, EXIT_ERROR, EXIT_OK};
+
+/// What a key declared with an empty value does to the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum EmptyMode {
+    /// Fail the run, the same as a missing key. The default.
+    Fail,
+    /// List the key and warn, and let the run pass.
+    Warn,
+}
+
+impl From<EmptyMode> for EmptySeverity {
+    fn from(mode: EmptyMode) -> Self {
+        match mode {
+            EmptyMode::Fail => EmptySeverity::Fail,
+            EmptyMode::Warn => EmptySeverity::Warn,
+        }
+    }
+}
 
 /// Find environment variables used in your code but missing from the env
 /// example file, and variables defined there that nothing uses.
@@ -35,6 +54,11 @@ struct Cli {
     /// that may be incomplete.
     #[arg(long)]
     strict: bool,
+
+    /// What a key declared with an empty value does: `fail` the run (default)
+    /// or only `warn`. Overrides emptyKeys in the config file.
+    #[arg(long, value_enum, value_name = "fail|warn")]
+    empty: Option<EmptyMode>,
 }
 
 fn main() -> ExitCode {
@@ -76,6 +100,7 @@ fn options_from(cli: &Cli) -> Options {
         config_path,
         extra_ignores: Vec::new(),
         strict: cli.strict,
+        empty: cli.empty.map(EmptySeverity::from),
     }
 }
 

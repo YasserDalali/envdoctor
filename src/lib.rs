@@ -30,6 +30,9 @@ pub struct Options {
     pub extra_ignores: Vec<String>,
     /// Treat a file that could not be read or parsed as a failure.
     pub strict: bool,
+    /// What a key declared with an empty value does. `None` takes the config
+    /// file's answer, and `fail` when the config is silent.
+    pub empty: Option<config::EmptySeverity>,
 }
 
 /// Resolve the settings, scan the tree and build the report.
@@ -70,6 +73,8 @@ pub fn analyze(opts: &Options) -> Result<Report, String> {
 
     let scan = scan::scan_tree(&root, &ignores);
 
+    let empty = opts.empty.or(cfg.empty).unwrap_or_default();
+
     Ok(report::build(
         &root,
         &env_files,
@@ -77,6 +82,7 @@ pub fn analyze(opts: &Options) -> Result<Report, String> {
         others,
         &scan,
         opts.strict,
+        empty,
     ))
 }
 
@@ -164,6 +170,58 @@ mod tests {
         .unwrap();
         assert!(strict.strict);
         assert_eq!(strict.exit_code(), 1, "strict fails on a scan it could not finish");
+    }
+
+    #[test]
+    fn empty_keys_fail_by_default_and_warn_when_the_config_says_so() {
+        use crate::config::EmptySeverity;
+
+        let dir = TempDir::new("empty-severity");
+        dir.write(".env.example", "STRIPE_SECRET_KEY=\nUSED=1\n");
+        dir.write(
+            "src/app.ts",
+            "process.env.STRIPE_SECRET_KEY;\nprocess.env.USED;\n",
+        );
+
+        let default = analyze(&Options {
+            root: Some(dir.path.clone()),
+            ..Options::default()
+        })
+        .unwrap();
+        assert_eq!(default.empty.len(), 1, "{:?}", default.empty);
+        assert_eq!(default.empty_severity, EmptySeverity::Fail);
+        assert_eq!(default.exit_code(), 1, "a blank key fails the run by default");
+
+        dir.write("envdoctor.config.json", r#"{ "emptyKeys": "warn" }"#);
+        let configured = analyze(&Options {
+            root: Some(dir.path.clone()),
+            config_path: Some(dir.path.join("envdoctor.config.json")),
+            ..Options::default()
+        })
+        .unwrap();
+        assert_eq!(configured.empty.len(), 1, "{:?}", configured.empty);
+        assert_eq!(configured.empty_severity, EmptySeverity::Warn);
+        assert_eq!(configured.exit_code(), 0, "the config turns it into a warning");
+    }
+
+    #[test]
+    fn the_flag_overrides_the_config_file() {
+        use crate::config::EmptySeverity;
+
+        let dir = TempDir::new("empty-flag");
+        dir.write(".env.example", "STRIPE_SECRET_KEY=\n");
+        dir.write("src/app.ts", "process.env.STRIPE_SECRET_KEY;\n");
+        dir.write("envdoctor.config.json", r#"{ "emptyKeys": "warn" }"#);
+
+        let report = analyze(&Options {
+            root: Some(dir.path.clone()),
+            config_path: Some(dir.path.join("envdoctor.config.json")),
+            empty: Some(EmptySeverity::Fail),
+            ..Options::default()
+        })
+        .unwrap();
+        assert_eq!(report.empty_severity, EmptySeverity::Fail);
+        assert_eq!(report.exit_code(), 1, "--empty fail wins over the config");
     }
 
     #[test]

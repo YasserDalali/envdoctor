@@ -2,7 +2,27 @@
 
 use std::path::Path;
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// What a key declared with an empty value does to the run.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EmptySeverity {
+    /// A blank key fails the run, the same as a missing one. The default.
+    #[default]
+    Fail,
+    /// A blank key is listed and warned about, and the run still passes.
+    Warn,
+}
+
+impl EmptySeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EmptySeverity::Fail => "fail",
+            EmptySeverity::Warn => "warn",
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
 pub struct Config {
@@ -21,6 +41,10 @@ pub struct Config {
     /// Extra gitignore-style patterns to skip, on top of the built-in list.
     #[serde(default)]
     pub ignore: Vec<String>,
+    /// What a key declared with an empty value does: `"fail"` (the default)
+    /// or `"warn"`.
+    #[serde(default, rename = "emptyKeys", alias = "empty_keys", alias = "empty")]
+    pub empty: Option<EmptySeverity>,
 }
 
 /// Accept `"envFile": "a"` and `"envFile": ["a", "b"]`.
@@ -91,6 +115,46 @@ mod tests {
                 "apps/api/.env.example".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn empty_keys_fail_the_run_unless_the_config_says_otherwise() {
+        let dir = TempDir::new("cfg-empty-default");
+        dir.write("envdoctor.config.json", r#"{ "envFile": ".env.sample" }"#);
+        let cfg = load(&dir.path.join("envdoctor.config.json")).unwrap().unwrap();
+        assert_eq!(cfg.empty, None);
+        assert_eq!(cfg.empty.unwrap_or_default(), EmptySeverity::Fail);
+    }
+
+    #[test]
+    fn reads_empty_keys_as_warn() {
+        for text in [
+            r#"{ "emptyKeys": "warn" }"#,
+            r#"{ "empty_keys": "warn" }"#,
+            r#"{ "empty": "warn" }"#,
+        ] {
+            let dir = TempDir::new("cfg-empty-warn");
+            dir.write("envdoctor.config.json", text);
+            let cfg = load(&dir.path.join("envdoctor.config.json")).unwrap().unwrap();
+            assert_eq!(cfg.empty, Some(EmptySeverity::Warn), "{text}");
+        }
+    }
+
+    #[test]
+    fn reads_empty_keys_as_fail() {
+        let dir = TempDir::new("cfg-empty-fail");
+        dir.write("envdoctor.config.json", r#"{ "emptyKeys": "fail" }"#);
+        let cfg = load(&dir.path.join("envdoctor.config.json")).unwrap().unwrap();
+        assert_eq!(cfg.empty, Some(EmptySeverity::Fail));
+    }
+
+    #[test]
+    fn an_unknown_empty_keys_value_is_an_error() {
+        let dir = TempDir::new("cfg-empty-bad");
+        dir.write("envdoctor.config.json", r#"{ "emptyKeys": "maybe" }"#);
+        let error = load(&dir.path.join("envdoctor.config.json")).unwrap_err();
+        assert!(error.contains("unknown variant"), "{error}");
+        assert!(error.contains("fail"), "{error}");
     }
 
     #[test]

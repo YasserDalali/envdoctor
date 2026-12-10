@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::config::EmptySeverity;
 use crate::envfile::File;
 use crate::scan::ScanResult;
 
@@ -62,6 +63,8 @@ pub struct Report {
     pub other_env_files: Vec<String>,
     /// Warnings about files that could not be read or parsed fail the run.
     pub strict: bool,
+    /// What an empty declaration does: fail the run, or only warn.
+    pub empty_severity: EmptySeverity,
     pub files_scanned: usize,
     pub missing: Vec<MissingVar>,
     pub empty: Vec<EmptyVar>,
@@ -78,6 +81,7 @@ pub fn build(
     other_env_files: Vec<String>,
     scan: &ScanResult,
     strict: bool,
+    empty_severity: EmptySeverity,
 ) -> Report {
     let declared = declared_names(env_files);
     let used = collect_used(scan);
@@ -94,6 +98,7 @@ pub fn build(
         env_file_source: env_file_source.to_string(),
         other_env_files,
         strict,
+        empty_severity,
         files_scanned: scan.files_scanned,
         missing,
         empty: find_empty(env_files),
@@ -253,14 +258,18 @@ fn collect_dynamic(scan: &ScanResult) -> Vec<DynamicAccess> {
 impl Report {
     /// 0 when nothing needs fixing, 1 when something does. This is the CI gate.
     /// In strict mode a warning means the scan did not finish, which fails too.
+    /// An empty declaration only fails while `empty_severity` is `fail`.
     pub fn exit_code(&self) -> u8 {
         if self.strict && !self.warnings.is_empty() {
             return crate::EXIT_MISSING;
         }
-        if self.missing.is_empty() && self.empty.is_empty() {
-            return crate::EXIT_OK;
+        if !self.missing.is_empty() {
+            return crate::EXIT_MISSING;
         }
-        crate::EXIT_MISSING
+        if !self.empty.is_empty() && self.empty_severity == EmptySeverity::Fail {
+            return crate::EXIT_MISSING;
+        }
+        crate::EXIT_OK
     }
 
     pub fn to_json(&self) -> String {
@@ -322,10 +331,16 @@ impl Report {
 
     fn render_empty(&self) -> String {
         let mut out = String::new();
+        let note = if self.empty_severity == EmptySeverity::Warn {
+            "  (warning only)"
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "\nEMPTY ({})  declared with no value in {}\n",
+            "\nEMPTY ({})  declared with no value in {}{}\n",
             self.empty.len(),
-            self.env_file
+            self.env_file,
+            note
         ));
         if self.empty.is_empty() {
             out.push_str("  none\n");
@@ -385,20 +400,37 @@ impl Report {
 
         if self.missing.is_empty() {
             out.push_str("No missing environment variables.\n");
-            return out;
-        }
-        if self.missing.len() == 1 {
+        } else if self.missing.len() == 1 {
             out.push_str(&format!(
                 "1 missing environment variable. Add it to {}.\n",
                 self.env_file
             ));
-            return out;
+        } else {
+            out.push_str(&format!(
+                "{} missing environment variables. Add them to {}.\n",
+                self.missing.len(),
+                self.env_file
+            ));
         }
-        out.push_str(&format!(
-            "{} missing environment variables. Add them to {}.\n",
-            self.missing.len(),
-            self.env_file
-        ));
+
+        if !self.empty.is_empty() {
+            let note = match self.empty_severity {
+                EmptySeverity::Fail => "",
+                EmptySeverity::Warn => " (warning only, the run still passes)",
+            };
+            if self.empty.len() == 1 {
+                out.push_str(&format!(
+                    "1 empty environment variable{note}. Fill it in {}.\n",
+                    self.env_file
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{} empty environment variables{note}. Fill them in {}.\n",
+                    self.empty.len(),
+                    self.env_file
+                ));
+            }
+        }
         out
     }
 }
@@ -445,11 +477,23 @@ mod tests {
     }
 
     fn report(entries: &[Entry], scan: &ScanResult) -> Report {
+        report_with(entries, scan, EmptySeverity::Fail)
+    }
+
+    fn report_with(entries: &[Entry], scan: &ScanResult, empty_severity: EmptySeverity) -> Report {
         let files = vec![File {
             name: ".env.example".to_string(),
             entries: entries.to_vec(),
         }];
-        build(Path::new("."), &files, "auto", Vec::new(), scan, false)
+        build(
+            Path::new("."),
+            &files,
+            "auto",
+            Vec::new(),
+            scan,
+            false,
+            empty_severity,
+        )
     }
 
     #[test]
@@ -535,6 +579,48 @@ mod tests {
         assert_eq!(report.empty[0].line, 4);
         assert_eq!(report.exit_code(), 1);
         assert!(report.render().contains("EMPTY (1)"));
+    }
+
+    #[test]
+    fn an_empty_key_only_warns_when_the_severity_is_warn() {
+        let declared = vec![
+            Entry {
+                name: "STRIPE_SECRET_KEY".into(),
+                line: 4,
+                empty: true,
+            },
+            Entry {
+                name: "USED".into(),
+                line: 1,
+                empty: false,
+            },
+        ];
+        let scan = scan_of(
+            &[("STRIPE_SECRET_KEY", "src/a.ts", 3), ("USED", "src/a.ts", 1)],
+            &[],
+        );
+        let report = report_with(&declared, &scan, EmptySeverity::Warn);
+
+        assert_eq!(report.empty.len(), 1, "{:?}", report.empty);
+        assert_eq!(report.exit_code(), 0, "a warned empty key must not fail");
+        let text = report.render();
+        assert!(text.contains("EMPTY (1)"), "{text}");
+        assert!(text.contains("warning only"), "{text}");
+        assert!(
+            text.contains("Fill it in .env.example."),
+            "{text}"
+        );
+
+        let json: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
+        assert_eq!(json["empty_severity"], "warn");
+        assert_eq!(json["empty"][0]["name"], "STRIPE_SECRET_KEY");
+    }
+
+    #[test]
+    fn the_default_severity_is_fail_in_json() {
+        let report = report(&entries(&[("USED", 1)]), &scan_of(&[], &[]));
+        let json: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
+        assert_eq!(json["empty_severity"], "fail");
     }
 
     #[test]
