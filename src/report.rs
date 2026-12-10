@@ -22,6 +22,16 @@ pub struct MissingVar {
     pub occurrences: Vec<Occurrence>,
 }
 
+/// Declared in an env file with no value, which fails at runtime the same way
+/// a missing one does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EmptyVar {
+    pub name: String,
+    /// The env file that declares it.
+    pub file: String,
+    pub line: u32,
+}
+
 /// In the env example file, never used in code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UnusedVar {
@@ -52,6 +62,7 @@ pub struct Report {
     pub other_env_files: Vec<String>,
     pub files_scanned: usize,
     pub missing: Vec<MissingVar>,
+    pub empty: Vec<EmptyVar>,
     pub unused: Vec<UnusedVar>,
     pub dynamic: Vec<DynamicAccess>,
     pub warnings: Vec<String>,
@@ -81,6 +92,7 @@ pub fn build(
         other_env_files,
         files_scanned: scan.files_scanned,
         missing,
+        empty: find_empty(env_files),
         unused: find_unused(env_files, &used, &covered),
         dynamic: collect_dynamic(scan),
         warnings: scan.warnings.clone(),
@@ -149,7 +161,8 @@ fn find_unused(
     let mut unused = Vec::new();
     for file in env_files {
         for entry in &file.entries {
-            if used.contains_key(&entry.name) || covered.contains(&entry.name) {
+            // An empty declaration is already reported in EMPTY.
+            if entry.empty || used.contains_key(&entry.name) || covered.contains(&entry.name) {
                 continue;
             }
             unused.push(UnusedVar {
@@ -160,6 +173,24 @@ fn find_unused(
         }
     }
     unused
+}
+
+/// Names declared with no value, one entry per declaration.
+fn find_empty(env_files: &[File]) -> Vec<EmptyVar> {
+    let mut empty = Vec::new();
+    for file in env_files {
+        for entry in &file.entries {
+            if !entry.empty {
+                continue;
+            }
+            empty.push(EmptyVar {
+                name: entry.name.clone(),
+                file: file.name.clone(),
+                line: entry.line,
+            });
+        }
+    }
+    empty
 }
 
 /// A template key covers every declared name with its prefix. A prefix that
@@ -216,9 +247,9 @@ fn collect_dynamic(scan: &ScanResult) -> Vec<DynamicAccess> {
 }
 
 impl Report {
-    /// 0 when MISSING is empty, 1 when it is not. This is the CI gate.
+    /// 0 when nothing needs fixing, 1 when something does. This is the CI gate.
     pub fn exit_code(&self) -> u8 {
-        if self.missing.is_empty() {
+        if self.missing.is_empty() && self.empty.is_empty() {
             return crate::EXIT_OK;
         }
         crate::EXIT_MISSING
@@ -232,6 +263,7 @@ impl Report {
         let mut out = String::new();
         out.push_str(&self.render_header());
         out.push_str(&self.render_missing());
+        out.push_str(&self.render_empty());
         out.push_str(&self.render_unused());
         out.push_str(&self.render_dynamic());
         out.push_str(&self.render_footer());
@@ -276,6 +308,23 @@ impl Report {
             for place in &var.occurrences {
                 out.push_str(&format!("    {}:{}\n", place.file, place.line));
             }
+        }
+        out
+    }
+
+    fn render_empty(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "\nEMPTY ({})  declared with no value in {}\n",
+            self.empty.len(),
+            self.env_file
+        ));
+        if self.empty.is_empty() {
+            out.push_str("  none\n");
+            return out;
+        }
+        for var in &self.empty {
+            out.push_str(&format!("  {}  ({}:{})\n", var.name, var.file, var.line));
         }
         out
     }
@@ -358,6 +407,7 @@ mod tests {
             out.push(Entry {
                 name: (*name).to_string(),
                 line: *line,
+                empty: false,
             });
         }
         out
@@ -448,6 +498,35 @@ mod tests {
             });
         }
         result
+    }
+
+    #[test]
+    fn a_key_declared_with_an_empty_value_is_reported() {
+        let declared = vec![
+            Entry {
+                name: "STRIPE_SECRET_KEY".into(),
+                line: 4,
+                empty: true,
+            },
+            Entry {
+                name: "USED".into(),
+                line: 1,
+                empty: false,
+            },
+        ];
+        let scan = scan_of(
+            &[("STRIPE_SECRET_KEY", "src/a.ts", 3), ("USED", "src/a.ts", 1)],
+            &[],
+        );
+        let report = report(&declared, &scan);
+
+        assert!(report.missing.is_empty(), "{:?}", report.missing);
+        assert_eq!(report.empty.len(), 1, "{:?}", report.empty);
+        assert_eq!(report.empty[0].name, "STRIPE_SECRET_KEY");
+        assert_eq!(report.empty[0].file, ".env.example");
+        assert_eq!(report.empty[0].line, 4);
+        assert_eq!(report.exit_code(), 1);
+        assert!(report.render().contains("EMPTY (1)"));
     }
 
     #[test]
