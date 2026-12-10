@@ -4,6 +4,7 @@
 Every sheet is a 1000-unit-wide SVG. Fonts are subset to the glyphs a sheet uses
 and embedded as WOFF, so the SVG renders the same anywhere. Run from the repo
 root:  python3 scripts/build.py   (add --no-png to skip the PNG render)
+The demo cards in docs/readme/demo-*.gif come from scripts/round-demo.py.
 """
 import base64
 import collections
@@ -194,6 +195,39 @@ def rule(t, x1, y, x2):
     return f'<line x1="{x1:.1f}" y1="{y:.1f}" x2="{x2:.1f}" y2="{y:.1f}" stroke="{t["rule"]}"/>'
 
 
+def bloom_def(t, gid, opacity):
+    """A soft accent bloom. It fades to nothing at its own edge, so it reads as
+    light on the page rather than as a panel with a border."""
+    return (
+        f'<radialGradient id="{gid}">'
+        f'<stop offset="0" stop-color="{t["accent"]}" stop-opacity="{opacity}"/>'
+        f'<stop offset="55%" stop-color="{t["accent"]}" stop-opacity="{opacity * 0.38:.3f}"/>'
+        f'<stop offset="100%" stop-color="{t["accent"]}" stop-opacity="0"/>'
+        f'</radialGradient>'
+    )
+
+
+def bloom(gid, cx, cy, rx, ry):
+    return f'<ellipse cx="{cx:.0f}" cy="{cy:.0f}" rx="{rx:.0f}" ry="{ry:.0f}" fill="url(#{gid})"/>'
+
+
+def streak_def(t, gid, opacity=0.10):
+    return (
+        f'<linearGradient id="{gid}" x1="0" y1="0" x2="1" y2="0">'
+        f'<stop offset="0" stop-color="{t["accent"]}" stop-opacity="0"/>'
+        f'<stop offset="50%" stop-color="{t["accent"]}" stop-opacity="{opacity}"/>'
+        f'<stop offset="100%" stop-color="{t["accent"]}" stop-opacity="0"/>'
+        f'</linearGradient>'
+    )
+
+
+def streak(gid, x1, y1, x2, y2, width=1.1):
+    return (
+        f'<line x1="{x1:.0f}" y1="{y1:.0f}" x2="{x2:.0f}" y2="{y2:.0f}" '
+        f'stroke="url(#{gid})" stroke-width="{width}"/>'
+    )
+
+
 # ---------------------------------------------------------------- sheets
 def section(t, num, title, path):
     """Section title: big number, spaced caps, a rule, and a path on the right."""
@@ -218,6 +252,12 @@ def header(t, D):
     # Walk the layout once to know the height, then draw into an SVG of that height.
     h = 108 + len(tlines) * (tsize + 6) + 34 + len(lede) * 26 + 26 + 26 + len(H["rows"]) * 24 + 14
     o = svg_open(t, h, f"{H['kicker']}: {H['title']}")
+    # the header glow: an accent bloom behind the banner, plus two faint streaks
+    o.append(bloom_def(t, "hg", 0.16 if t is THEMES["light"] else 0.13))
+    o.append(streak_def(t, "hs"))
+    o.append(bloom("hg", W * 0.34, 92, 560, 300))
+    o.append(streak("hs", W * 0.06, h, W * 0.30, -40))
+    o.append(streak("hs", W * 0.42, h, W * 0.62, -40, 0.8))
     o.append(T(PAD, 34, H["kicker"].upper(), 11, "faint", ls=2.5))
     o.append(T(W - PAD, 34, H["right"].upper(), 11, "faint", anchor="end", ls=2.5))
     o.append(rule(t, PAD, 48, W - PAD))
@@ -285,7 +325,7 @@ def options(t, D):
     gap = 28
     cw = (W - 2 * PAD - gap * (len(cols) - 1)) / len(cols)
     row = 34
-    note = wrap(O["note"], 10.5, W - 2 * PAD, mono=True)
+    note = rich_wrap(O["note"], 10.5, W - 2 * PAD)
     tallest = max(len(c["items"]) for c in cols)
     h = 56 + tallest * row + 18 + len(note) * 15 + 14
     o = svg_open(t, h, "Options: " + "; ".join(f"{c['name']}: {', '.join(i[0] for i in c['items'])}" for c in cols))
@@ -301,7 +341,7 @@ def options(t, D):
                 o.append(T(x, y + 14, fit(desc, 11.5, cw - 12, mono=False), 11.5, "soft", font="s"))
             y += row
     for j, line in enumerate(note):
-        o.append(T(PAD, h - 14 - (len(note) - 1 - j) * 15, line, 10.5, "faint"))
+        rich_draw(o, PAD, h - 14 - (len(note) - 1 - j) * 15, line, 10.5, "faint")
     o.append("</svg>")
     return "\n".join(o)
 
@@ -314,7 +354,7 @@ def reads(t, D):
         if kind == "forms":
             rows.append((label, [("mono", v) for v in value]))
         else:
-            rows.append((label, [("soft", line) for line in wrap(value, 13.5, W - 2 * PAD - 232, mono=False)]))
+            rows.append((label, [("rich", line) for line in rich_wrap(value, 13.5, W - 2 * PAD - 232)]))
     heights = [max(24, 20 * len(lines) + 10) for _, lines in rows]
     h = 30 + sum(heights) + 12
     o = svg_open(t, h, "How it reads: " + "; ".join(r[0] for r in rows))
@@ -327,6 +367,9 @@ def reads(t, D):
             if cls == "mono":
                 o.append(T(PAD + 232, yy, line, 12.5, "ink"))
                 yy += 20
+            elif cls == "rich":
+                rich_draw(o, PAD + 232, yy, line, 13.5, "soft")
+                yy += 20
             else:
                 o.append(T(PAD + 232, yy, line, 13.5, "soft", font="s"))
                 yy += 20
@@ -336,35 +379,59 @@ def reads(t, D):
 
 
 def numbers(t, D):
-    """Measured times as bars against the slowest, then the facts that trace each number."""
+    """Rust against the JavaScript port on the same corpus, on one scale.
+
+    The scale is the slowest row, so the Rust bar is a sliver next to the
+    JavaScript one instead of a full bar that reads as slow."""
     N = D["numbers"]
-    row = 46
-    top = 60
+    rows = N["rows"]
+    row = 62
+    top = 86
     facts = wrap(N["facts"], 11, W - 2 * PAD, mono=True)
-    h = top + len(N["rows"]) * row + 18 + len(facts) * 16 + 12
-    slowest = max(ms for _, _, ms in N["rows"])
-    o = svg_open(t, h, "Measured times: " + "; ".join(f"{w}: {v}" for w, v, _ in N["rows"]))
+    h = top + len(rows) * row + 16 + len(facts) * 16 + 14
+    slowest = max(max(r["rust_ms"], r["js_ms"]) for r in rows)
+    o = svg_open(t, h, "Measured times, Rust and JavaScript: "
+                 + "; ".join(f"{r['what']}: rust {r['rust']}, javascript {r['js']}" for r in rows))
     o.append(T(PAD, 24, N["title"].upper(), 10.5, "faint", ls=2))
+    # legend
+    o.append(f'<circle cx="{PAD + 3}" cy="{44}" r="3.5" fill="{t["accent"]}"/>')
+    o.append(T(PAD + 14, 48, "RUST", 10, "faint", ls=2))
+    o.append(f'<circle cx="{PAD + 74}" cy="{44}" r="3.5" fill="{t["soft"]}"/>')
+    o.append(T(PAD + 85, 48, "JAVASCRIPT", 10, "faint", ls=2))
+    x0 = PAD + 430
+    track = 300
     y = top
-    for what, value, ms in N["rows"]:
-        o.append(T(PAD, y, what, 13, "soft", font="s"))
-        o.append(T(PAD + 470, y, value, 12.5, "ink", anchor="end"))
-        o.append(f'<line x1="{PAD + 486}" y1="{y - 4}" x2="{PAD + 486 + 300}" y2="{y - 4}" stroke="{t["rule"]}"/>')
-        bar = max(4, 300 * ms / slowest)
-        colour = t["accent"] if ms == slowest else t["soft"]
-        o.append(f'<line x1="{PAD + 486}" y1="{y - 4}" x2="{PAD + 486 + bar:.1f}" y2="{y - 4}" stroke="{colour}" stroke-width="3" stroke-linecap="round"/>')
+    for r in rows:
+        o.append(T(PAD, y + 4, r["what"], 13, "soft", font="s"))
+        for value, ms, colour, yy in (
+            (r["rust"], r["rust_ms"], t["accent"], y - 2),
+            (r["js"], r["js_ms"], t["soft"], y + 20),
+        ):
+            o.append(T(x0 - 16, yy + 4, value, 11.5, "ink", anchor="end"))
+            o.append(f'<line x1="{x0}" y1="{yy}" x2="{x0 + track}" y2="{yy}" stroke="{t["rule"]}" stroke-width="1"/>')
+            bar = max(4, track * ms / slowest)
+            o.append(
+                f'<line x1="{x0}" y1="{yy}" x2="{x0 + bar:.1f}" y2="{yy}" stroke="{colour}" '
+                f'stroke-width="4" stroke-linecap="round"/>'
+            )
         y += row
-    o.append(rule(t, PAD, h - 14 - len(facts) * 16 - 8, W - PAD))
+    o.append(rule(t, PAD, h - 12 - len(facts) * 16 - 10, W - PAD))
     for j, line in enumerate(facts):
-        o.append(T(PAD, h - 14 - (len(facts) - 1 - j) * 16, line, 11, "faint"))
+        o.append(T(PAD, h - 12 - (len(facts) - 1 - j) * 16, line, 11, "faint"))
     o.append("</svg>")
     return "\n".join(o)
 
 
 def footer(t, D):
     F = D["footer"]
-    h = 64
+    h = 96
     o = svg_open(t, h, "Status: " + F["status"])
+    # the footer aurora: light rising from the bottom edge, gone before the rule
+    o.append(bloom_def(t, "fa", 0.20 if t is THEMES["light"] else 0.16))
+    o.append(streak_def(t, "fs", 0.12))
+    o.append(bloom("fa", W * 0.5, h + 64, 640, 210))
+    o.append(streak("fs", W * 0.18, h, W * 0.44, 6))
+    o.append(streak("fs", W * 0.58, h, W * 0.86, 6, 0.8))
     o.append(rule(t, PAD, 12, W - PAD))
     o.append(f'<circle cx="{PAD + 4}" cy="38" r="4" fill="{t["accent"]}"/>')
     o.append(T(PAD + 18, 42, "STATUS · " + F["status"].upper(), 11, "ink", ls=2.5))
@@ -403,13 +470,10 @@ def demo_md(D):
     demo = D["demo"]
     sample = "\n".join(D["sample"])
     return [
-        "## demo",
-        "",
-        "<table>",
-        "  <tr>",
-        f'    <td><img src="{demo["gif"]}" width="100%" alt="{esc(demo["alt"])}"></td>',
-        "  </tr>",
-        "</table>",
+        "<picture>",
+        '  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/demo-dark.gif"/>',
+        f'  <img src="docs/readme/demo-light.gif" width="100%" alt="{esc(demo["alt"])}"/>',
+        "</picture>",
         "",
         f'[Demo project]({demo["fixture"]})',
         "",
@@ -442,7 +506,10 @@ def readme(D, sheets):
 
 
 def render_pngs(names):
-    """GitHub serves PNG reliably, so each sheet ships as PNG as well as SVG."""
+    """GitHub serves PNG reliably, so each sheet ships as PNG as well as SVG.
+
+    The window is opened taller than the sheet and the extra space is cropped:
+    Chrome paints only part of a page when the window is as short as a footer."""
     chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
     if not chrome:
         print("no chrome, PNGs skipped")
@@ -463,13 +530,25 @@ def render_pngs(names):
             subprocess.run(
                 [chrome, "--headless", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
                  f"--user-data-dir={tmp}/prof", "--virtual-time-budget=600",
-                 "--force-device-scale-factor=2", f"--window-size={w},{h}",
+                 "--force-device-scale-factor=2", f"--window-size={w},{h + 240}",
                  f"--screenshot={png}", page.as_uri()],
                 check=True, capture_output=True,
             )
+            crop(png, w, h)
             shutil.copy(png, src.with_suffix(".png"))
             shutil.rmtree(tmp, ignore_errors=True)
     print("rendered PNGs")
+
+
+def crop(png, w, h):
+    """Trim the spare window height, keeping the sheet's own scale."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return
+    image = Image.open(png)
+    scale = image.size[0] / w
+    image.crop((0, 0, image.size[0], round(h * scale))).save(png)
 
 
 def main():
@@ -487,7 +566,7 @@ def main():
         "options": "src/main.rs",
         "reads": "src/scan.rs",
         "commands": "Cargo.toml",
-        "numbers": "src/lib.rs",
+        "numbers": "bench/bench.mjs",
     }
     builders = {"lists": lists, "options": options, "reads": reads, "numbers": numbers}
 

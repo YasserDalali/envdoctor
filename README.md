@@ -4,13 +4,10 @@
 
 </div>
 
-## demo
-
-<table>
-  <tr>
-    <td><img src="docs/readme/demo.gif" width="100%" alt="envdoctor scans a TypeScript project and reports one missing variable, one unused variable, and one dynamic access."></td>
-  </tr>
-</table>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/demo-dark.gif"/>
+  <img src="docs/readme/demo-light.gif" width="100%" alt="envdoctor scans a TypeScript project and reports one missing variable, one unused variable, and one dynamic access."/>
+</picture>
 
 [Demo project](docs/readme/demo)
 
