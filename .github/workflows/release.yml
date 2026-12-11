@@ -128,18 +128,18 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           for dir in npm/env-doctor-linux-x64 npm/env-doctor-darwin-arm64 npm/env-doctor-darwin-x64 npm/env-doctor-win32-x64; do
-            npm publish "$dir" --provenance --access public
+            ( cd "$dir" && npm publish --provenance --access public )
           done
 
       - name: Publish the launcher
         if: github.event_name == 'push' || inputs.dry_run == false
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish npm/env-doctor --provenance --access public
+        run: cd npm/env-doctor && npm publish --provenance --access public
 
       - name: Show what would have been published
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run != false
         run: |
           for dir in npm/env-doctor-linux-x64 npm/env-doctor-darwin-arm64 npm/env-doctor-darwin-x64 npm/env-doctor-win32-x64 npm/env-doctor; do
-            npm publish "$dir" --dry-run
+            ( cd "$dir" && npm publish --dry-run )
           done
