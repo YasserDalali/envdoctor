@@ -1,6 +1,6 @@
 {
   "name": "@yasserdalali/env-doctor",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Find environment variables used in your JS/TS code but missing from your .env example file, and variables defined there that nothing uses.",
   "license": "MIT",
   "author": "Yasser Dalali",
