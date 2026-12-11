@@ -1,6 +1,6 @@
 [package]
 name = "envdoctor"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.74"
 description = "Find environment variables used in your code but missing from your .env example file, and variables defined there that nothing uses."

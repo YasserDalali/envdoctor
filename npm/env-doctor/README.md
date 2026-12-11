@@ -45,13 +45,13 @@ DYNAMIC (1)  cannot be verified
 ## Install
 
 ```bash
-npm install -g env-doctor
+npm install -g @yasserdalali/env-doctor
 ```
 
 Run it once without installing:
 
 ```bash
-npx env-doctor
+npx @yasserdalali/env-doctor
 ```
 
 Prebuilt binaries ship for Linux x64, macOS Intel, macOS Apple silicon and Windows x64. Everywhere else, build from source:

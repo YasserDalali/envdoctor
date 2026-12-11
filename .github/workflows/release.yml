@@ -10,9 +10,11 @@ name: release
 # Auth is the NPM_TOKEN repository secret, a granular npm token with publish
 # rights on the package.
 #
-# No --provenance for now: npm's sigstore transparency log answered 500 on the
-# first run (TLOG_CREATE_ENTRY_ERROR) and killed the publish partway. Add it
-# back once that log is healthy.
+# --provenance is required, not cosmetic: publishing from this workflow with
+# provenance is what lets npm accept the package without an interactive 2FA
+# prompt. A plain `npm publish` from a machine gets staged and waits for the
+# maintainer to approve it. The transparency log answered 500 once, so the
+# publish step retries before giving up.
 
 on:
   push:
@@ -27,6 +29,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
   build:
@@ -129,7 +132,12 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         working-directory: npm/env-doctor
-        run: npm publish --access public
+        run: |
+          npm publish --provenance --access public || {
+            echo "publish failed, retrying once in 20s"
+            sleep 20
+            npm publish --provenance --access public
+          }
 
       - name: Show what would have been published
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run != false
