@@ -8,6 +8,10 @@ name: release
 #
 # Auth is the NPM_TOKEN repository secret, a granular npm token with publish
 # rights on these packages.
+#
+# No --provenance: npm's sigstore transparency log answered 500 on the first
+# run (TLOG_CREATE_ENTRY_ERROR) and killed the publish after two packages.
+# Add it back once the registry's log is healthy.
 
 on:
   push:
@@ -22,7 +26,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   build:
@@ -128,14 +131,14 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           for dir in npm/env-doctor-linux-x64 npm/env-doctor-darwin-arm64 npm/env-doctor-darwin-x64 npm/env-doctor-win32-x64; do
-            ( cd "$dir" && npm publish --provenance --access public )
+            ( cd "$dir" && npm publish --access public )
           done
 
       - name: Publish the launcher
         if: github.event_name == 'push' || inputs.dry_run == false
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: cd npm/env-doctor && npm publish --provenance --access public
+        run: cd npm/env-doctor && npm publish --access public
 
       - name: Show what would have been published
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run != false
