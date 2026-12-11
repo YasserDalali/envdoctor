@@ -1,0 +1,24 @@
+{
+  "name": "env-doctor-darwin-arm64",
+  "version": "0.1.0",
+  "description": "The envdoctor binary for macOS arm64 (Apple silicon). Installed by env-doctor.",
+  "license": "MIT",
+  "author": "Yasser Dalali",
+  "homepage": "https://github.com/YasserDalali/envdoctor#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YasserDalali/envdoctor.git"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "name": "env-doctor",
+  "version": "0.1.0",
+  "description": "Find environment variables used in your JS/TS code but missing from your .env example file, and variables defined there that nothing uses.",
+  "license": "MIT",
+  "author": "Yasser Dalali",
+  "homepage": "https://github.com/YasserDalali/envdoctor#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YasserDalali/envdoctor.git"
+  },
+  "bugs": {
+    "url": "https://github.com/YasserDalali/envdoctor/issues"
+  },
+  "bin": {
+    "envdoctor": "bin/env-doctor.js",
+    "env-doctor": "bin/env-doctor.js"
+  },
+  "files": [
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=16"
+  },
+  "optionalDependencies": {
+    "env-doctor-linux-x64": "0.1.0",
+    "env-doctor-darwin-x64": "0.1.0",
+    "env-doctor-darwin-arm64": "0.1.0",
+    "env-doctor-win32-x64": "0.1.0"
+  },
+  "keywords": [
+    "env",
+    "dotenv",
+    "environment-variables",
+    "lint",
+    "ci",
+    "cli",
+    "rust",
+    "typescript",
+    "javascript"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

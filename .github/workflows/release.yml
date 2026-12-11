@@ -1,0 +1,145 @@
+name: release
+
+# Publishes the npm packages when a version tag is pushed.
+#
+# One tag publishes five packages: the env-doctor launcher and one binary
+# package per platform it lists in optionalDependencies. npm installs only the
+# binary package that matches the machine, and the launcher runs it.
+#
+# Auth is the NPM_TOKEN repository secret, a granular npm token with publish
+# rights on these packages.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and pack, stop before publishing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build:
+    name: build ${{ matrix.pkg }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            pkg: env-doctor-linux-x64
+            bin: envdoctor
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            pkg: env-doctor-darwin-arm64
+            bin: envdoctor
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            pkg: env-doctor-darwin-x64
+            bin: envdoctor
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            pkg: env-doctor-win32-x64
+            bin: envdoctor.exe
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Put the binary in its package
+        shell: bash
+        run: |
+          mkdir -p "npm/${{ matrix.pkg }}/bin"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "npm/${{ matrix.pkg }}/bin/${{ matrix.bin }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.pkg }}
+          path: npm/${{ matrix.pkg }}
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Use a recent npm
+        run: npm install -g npm@11
+
+      - name: Check the tag matches the crate version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          crate="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          echo "tag $tag, crate $crate"
+          if [ "$tag" != "$crate" ]; then
+            echo "tag does not match Cargo.toml"
+            exit 1
+          fi
+
+      # Each artifact is named after its package, so it lands in npm/<package>/.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*"
+          path: npm
+
+      - name: Set every package to the tag version
+        run: |
+          node - <<'EOF'
+          const fs = require("fs");
+          const version = process.env.GITHUB_REF_NAME.replace(/^v/, "");
+          const dirs = fs.readdirSync("npm").filter((d) => d.startsWith("env-doctor"));
+          for (const dir of dirs) {
+            const file = `npm/${dir}/package.json`;
+            const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
+            pkg.version = version;
+            if (pkg.optionalDependencies) {
+              for (const name of Object.keys(pkg.optionalDependencies)) {
+                pkg.optionalDependencies[name] = version;
+              }
+            }
+            fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");
+            console.log(`${pkg.name}@${pkg.version}`);
+          }
+          EOF
+
+      - name: Publish the binary packages first
+        if: github.event_name == 'push' || inputs.dry_run == false
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          for dir in npm/env-doctor-linux-x64 npm/env-doctor-darwin-arm64 npm/env-doctor-darwin-x64 npm/env-doctor-win32-x64; do
+            npm publish "$dir" --provenance --access public
+          done
+
+      - name: Publish the launcher
+        if: github.event_name == 'push' || inputs.dry_run == false
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish npm/env-doctor --provenance --access public
+
+      - name: Show what would have been published
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run != false
+        run: |
+          for dir in npm/env-doctor-linux-x64 npm/env-doctor-darwin-arm64 npm/env-doctor-darwin-x64 npm/env-doctor-win32-x64 npm/env-doctor; do
+            npm publish "$dir" --dry-run
+          done

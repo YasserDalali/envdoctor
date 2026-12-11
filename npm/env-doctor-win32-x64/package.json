@@ -1,0 +1,24 @@
+{
+  "name": "env-doctor-win32-x64",
+  "version": "0.1.0",
+  "description": "The envdoctor binary for Windows x64. Installed by env-doctor.",
+  "license": "MIT",
+  "author": "Yasser Dalali",
+  "homepage": "https://github.com/YasserDalali/envdoctor#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YasserDalali/envdoctor.git"
+  },
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

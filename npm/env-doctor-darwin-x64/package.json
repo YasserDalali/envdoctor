@@ -1,0 +1,24 @@
+{
+  "name": "env-doctor-darwin-x64",
+  "version": "0.1.0",
+  "description": "The envdoctor binary for macOS x64 (Intel). Installed by env-doctor.",
+  "license": "MIT",
+  "author": "Yasser Dalali",
+  "homepage": "https://github.com/YasserDalali/envdoctor#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YasserDalali/envdoctor.git"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}
