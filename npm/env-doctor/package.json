@@ -24,12 +24,6 @@
   "engines": {
     "node": ">=16"
   },
-  "optionalDependencies": {
-    "env-doctor-linux-x64": "0.1.0",
-    "env-doctor-darwin-x64": "0.1.0",
-    "env-doctor-darwin-arm64": "0.1.0",
-    "env-doctor-win32-x64": "0.1.0"
-  },
   "keywords": [
     "env",
     "dotenv",

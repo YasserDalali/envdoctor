@@ -1,17 +1,18 @@
 name: release
 
-# Publishes the npm packages when a version tag is pushed.
+# Publishes envdoctor to npm when a version tag is pushed.
 #
-# One tag publishes five packages: the env-doctor launcher and one binary
-# package per platform it lists in optionalDependencies. npm installs only the
-# binary package that matches the machine, and the launcher runs it.
+# One package carries the four prebuilt binaries (linux x64, macOS Intel,
+# macOS Apple silicon, Windows x64) and the launcher picks the one that
+# matches the machine. One package means one name to keep, and no per-platform
+# package names competing with each other at publish time.
 #
 # Auth is the NPM_TOKEN repository secret, a granular npm token with publish
-# rights on these packages.
+# rights on the package.
 #
-# No --provenance: npm's sigstore transparency log answered 500 on the first
-# run (TLOG_CREATE_ENTRY_ERROR) and killed the publish after two packages.
-# Add it back once the registry's log is healthy.
+# No --provenance for now: npm's sigstore transparency log answered 500 on the
+# first run (TLOG_CREATE_ENTRY_ERROR) and killed the publish partway. Add it
+# back once that log is healthy.
 
 on:
   push:
@@ -29,7 +30,7 @@ permissions:
 
 jobs:
   build:
-    name: build ${{ matrix.pkg }}
+    name: build ${{ matrix.asset }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: true
@@ -37,19 +38,19 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            pkg: env-doctor-linux-x64
+            asset: envdoctor-linux-x64
             bin: envdoctor
           - os: macos-latest
             target: aarch64-apple-darwin
-            pkg: env-doctor-darwin-arm64
+            asset: envdoctor-darwin-arm64
             bin: envdoctor
           - os: macos-latest
             target: x86_64-apple-darwin
-            pkg: env-doctor-darwin-x64
+            asset: envdoctor-darwin-x64
             bin: envdoctor
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            pkg: env-doctor-win32-x64
+            asset: envdoctor-win32-x64.exe
             bin: envdoctor.exe
     steps:
       - uses: actions/checkout@v4
@@ -61,16 +62,16 @@ jobs:
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Put the binary in its package
+      - name: Collect the binary
         shell: bash
         run: |
-          mkdir -p "npm/${{ matrix.pkg }}/bin"
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "npm/${{ matrix.pkg }}/bin/${{ matrix.bin }}"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.pkg }}
-          path: npm/${{ matrix.pkg }}
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
           if-no-files-found: error
 
   publish:
@@ -99,50 +100,38 @@ jobs:
             exit 1
           fi
 
-      # Each artifact is named after its package, so it lands in npm/<package>/.
       - uses: actions/download-artifact@v4
         with:
           pattern: "*"
-          path: npm
+          merge-multiple: true
+          path: dist
 
-      - name: Set every package to the tag version
+      - name: Put the binaries in the package
+        run: |
+          ls -l dist
+          cp dist/envdoctor-linux-x64 dist/envdoctor-darwin-x64 dist/envdoctor-darwin-arm64 dist/envdoctor-win32-x64.exe npm/env-doctor/bin/
+          chmod +x npm/env-doctor/bin/envdoctor-linux-x64 npm/env-doctor/bin/envdoctor-darwin-x64 npm/env-doctor/bin/envdoctor-darwin-arm64
+
+      - name: Set the package version from the tag
         run: |
           node - <<'EOF'
           const fs = require("fs");
           const version = process.env.GITHUB_REF_NAME.replace(/^v/, "");
-          const dirs = fs.readdirSync("npm").filter((d) => d.startsWith("env-doctor"));
-          for (const dir of dirs) {
-            const file = `npm/${dir}/package.json`;
-            const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
-            pkg.version = version;
-            if (pkg.optionalDependencies) {
-              for (const name of Object.keys(pkg.optionalDependencies)) {
-                pkg.optionalDependencies[name] = version;
-              }
-            }
-            fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");
-            console.log(`${pkg.name}@${pkg.version}`);
-          }
+          const file = "npm/env-doctor/package.json";
+          const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
+          pkg.version = version;
+          fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");
+          console.log(`${pkg.name}@${pkg.version}`);
           EOF
 
-      - name: Publish the binary packages first
+      - name: Publish
         if: github.event_name == 'push' || inputs.dry_run == false
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          for dir in npm/env-doctor-linux-x64 npm/env-doctor-darwin-arm64 npm/env-doctor-darwin-x64 npm/env-doctor-win32-x64; do
-            ( cd "$dir" && npm publish --access public )
-          done
-
-      - name: Publish the launcher
-        if: github.event_name == 'push' || inputs.dry_run == false
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: cd npm/env-doctor && npm publish --access public
+        working-directory: npm/env-doctor
+        run: npm publish --access public
 
       - name: Show what would have been published
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run != false
-        run: |
-          for dir in npm/env-doctor-linux-x64 npm/env-doctor-darwin-arm64 npm/env-doctor-darwin-x64 npm/env-doctor-win32-x64 npm/env-doctor; do
-            ( cd "$dir" && npm publish --dry-run )
-          done
+        working-directory: npm/env-doctor
+        run: npm publish --dry-run

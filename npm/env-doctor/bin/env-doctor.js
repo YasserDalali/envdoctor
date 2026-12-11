@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 'use strict';
 
+const path = require('node:path');
+const fs = require('node:fs');
 const { spawnSync } = require('node:child_process');
 
-const PACKAGES = {
-  'linux-x64': 'env-doctor-linux-x64',
-  'darwin-x64': 'env-doctor-darwin-x64',
-  'darwin-arm64': 'env-doctor-darwin-arm64',
-  'win32-x64': 'env-doctor-win32-x64',
+const BINARIES = {
+  'linux-x64': 'envdoctor-linux-x64',
+  'darwin-x64': 'envdoctor-darwin-x64',
+  'darwin-arm64': 'envdoctor-darwin-arm64',
+  'win32-x64': 'envdoctor-win32-x64.exe',
 };
 
 function fail(message) {
@@ -16,9 +18,9 @@ function fail(message) {
 }
 
 const platform = `${process.platform}-${process.arch}`;
-const pkg = PACKAGES[platform];
+const name = BINARIES[platform];
 
-if (!pkg) {
+if (!name) {
   fail(
     `no prebuilt binary for ${platform}.\n` +
       `Build from source instead:\n` +
@@ -27,18 +29,22 @@ if (!pkg) {
   );
 }
 
-const exe = process.platform === 'win32' ? 'envdoctor.exe' : 'envdoctor';
+const binary = path.join(__dirname, name);
 
-let binary;
-try {
-  binary = require.resolve(`${pkg}/bin/${exe}`);
-} catch {
-  fail(
-    `the binary package ${pkg} is not installed.\n` +
-      `Reinstall it with:\n` +
-      `  npm install -g env-doctor\n` +
-      `If you use --ignore-scripts or --no-optional, drop them for this package.`
-  );
+if (!fs.existsSync(binary)) {
+  fail(`the ${platform} binary is missing from this install. Reinstall with:\n  npm install -g env-doctor`);
+}
+
+if (process.platform !== 'win32') {
+  try {
+    fs.accessSync(binary, fs.constants.X_OK);
+  } catch {
+    try {
+      fs.chmodSync(binary, 0o755);
+    } catch {
+      fail(`cannot make ${name} executable. Reinstall with:\n  npm install -g env-doctor`);
+    }
+  }
 }
 
 const result = spawnSync(binary, process.argv.slice(2), { stdio: 'inherit' });
