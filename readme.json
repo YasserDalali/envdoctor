@@ -309,7 +309,8 @@
   },
   "footer": {
     "status": "0.1.0",
-    "note": "MIT · 71 tests · issues #1–#9 done · #10 open"
+    "note": "MIT · 71 tests · issues #1–#9 done · #10 open",
+    "license": "MIT licensed. See [LICENSE](LICENSE)."
   },
   "alts": {
     "lists": "The three lists: MISSING, UNUSED and DYNAMIC",

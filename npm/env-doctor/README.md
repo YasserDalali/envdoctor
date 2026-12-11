@@ -169,4 +169,6 @@ Measured on a local machine, one process per run, against the same tool written 
 
 The JavaScript port is the same tool: same walk, same report, TypeScript's compiler as the parser, and its output diffs clean against the Rust binary on the corpus. 39 unit tests. To reproduce, see the `bench/rust-vs-javascript` branch (`bench/make-corpus.py`, then `bench/bench.mjs`).
 
+MIT licensed. See [LICENSE](https://github.com/YasserDalali/envdoctor/blob/main/LICENSE).
+
 <img src="https://raw.githubusercontent.com/YasserDalali/envdoctor/main/docs/readme/light/footer.png" width="100%" alt="envdoctor 0.1.0, MIT, 71 tests.">
