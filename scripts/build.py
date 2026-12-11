@@ -564,6 +564,9 @@ def readme(D, sheets):
     out = ['<div align="center">', "", pic("header", D["header"]["title"]), "", "</div>", ""]
     out.extend(demo_md(D))
     for num, (key, title) in enumerate(sheets, 1):
+        if key == "numbers" and D.get("compare"):
+            # the comparison table sits after what it does, before the numbers
+            out.append(D["compare"]["body"])
         out.append(pic(f"s{num:02d}", f"{num:02d} {title}"))
         if key == "commands":
             # the band header stays an image, the commands ship as copyable code

@@ -116,6 +116,23 @@ Or keep the report without failing the build:
       - run: envdoctor || true
 ```
 
+## How it compares
+
+The tools people already use here answer a different question. All of this is from their own docs and repos, checked 11 Dec 2026.
+
+| Tool | What it checks | Compares your code against the example file | Reports file and line | Fails CI | Language | Install |
+| --- | --- | --- | --- | --- | --- | --- |
+| envdoctor | Names your code reads against names your env example declares, plus empty values and dynamic lookups it cannot resolve | Yes, that is the whole job | Yes, for every missing name | Yes, exits 1 when MISSING is not empty | Rust | `npm i -g @yasserdalali/env-doctor`, `cargo install envdoctor` |
+| [dotenv-linter](https://github.com/dotenv-linter/dotenv-linter) | The env files themselves: duplicate keys, unordered keys, quoting, whitespace, lowercase keys, key without a value | No. Its `diff` compares two env files with each other | Yes, `file:line` on every warning | Yes, it ships a GitHub Action and reviewdog integration | Rust | install script, cargo, brew, snap |
+| [dotenv-safe](https://github.com/motdotla/dotenv-safe) | That every key in `.env.sample` is present after `.env` and the real environment are loaded | No. It compares the sample with `.env` and the process environment | No | Only if you call it and let the exception fail the run | JavaScript | `npm i dotenv-safe` |
+| [sync-dotenv](https://github.com/luqmanoop/sync-dotenv) | Which keys are in `.env` but not in `.env.example` | No. It compares `.env` with `.env.example` | No | No. It writes the missing keys into the example file instead | JavaScript | `npm i -g sync-dotenv` |
+| [varlock](https://github.com/dmno-dev/varlock) | Values against a `.env.schema` you write: types, required, sensitive, multi-environment, plus leak scanning | No. The schema replaces `.env.example` | No | Yes, it has an official GitHub Action | TypeScript | `npm i varlock`, brew, curl |
+| [t3-env](https://github.com/t3-oss/t3-env) | Values against a schema you write in TypeScript, at build and at runtime | No. The schema replaces `.env.example` | No | No. It throws when the app starts | TypeScript | `npm i @t3-oss/env-core` |
+
+What none of the others do is read your code: they lint an env file, or validate values against a schema you maintain by hand. envdoctor starts from the code and tells you the example file is behind.
+
+The other direction matters too. dotenv-linter catches problems inside the env file that envdoctor never looks at, such as ordering, quoting and duplicates, and varlock and t3-env check value types, which envdoctor does not do at all. Run one of those next to it if you need that.
+
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/dark/s05.png"/><img src="docs/readme/light/s05.png" width="100%" alt="05 the numbers"/></picture>
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/dark/numbers.png"/><img src="docs/readme/light/numbers.png" width="100%" alt="Measured times, tests and binary size"/></picture>
 
